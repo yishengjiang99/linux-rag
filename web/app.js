@@ -3,7 +3,9 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const STORE = "rag_chat_v1";
+const STORE = "rag_chat_v2"; // v1 stored admin answers; it is removed on load
+const OLD_STORE = "rag_chat_v1";
+const PRIVATE_CORPORA = ["cmd", "live", "prod"];
 const MAX_STORED = 60;
 
 const state = {
@@ -12,6 +14,8 @@ const state = {
   adminEnabled: true,
   files: [],
   busy: false,
+  epoch: 0,        // changes on logout or when the server reports non-admin after admin
+  statusSeq: 0,
 };
 
 // ---------- API ----------
@@ -38,21 +42,42 @@ function el(tag, cls, text) {
 
 // ---------- storage ----------
 
+function hasPrivateSources(m) {
+  return Array.isArray(m.sources) && m.sources.some((s) => s && PRIVATE_CORPORA.includes(s.corpus));
+}
+
+function isAdminMessage(m) {
+  return !!m.admin || hasPrivateSources(m);
+}
+
+// Admin answers and their sources stay in memory only.
 function save() {
   try {
-    const msgs = state.messages.filter((m) => !m.pending).slice(-MAX_STORED);
+    const msgs = state.messages.filter((m) => !m.pending && !isAdminMessage(m)).slice(-MAX_STORED);
     sessionStorage.setItem(STORE, JSON.stringify(msgs));
   } catch (e) { /* storage full or blocked: conversation just won't survive reload */ }
 }
 
 function load() {
   try {
+    sessionStorage.removeItem(OLD_STORE);
     const raw = sessionStorage.getItem(STORE);
     const msgs = raw ? JSON.parse(raw) : [];
     if (Array.isArray(msgs)) {
-      state.messages = msgs.filter((m) => m && typeof m.text === "string" && ["user", "assistant", "system"].includes(m.role));
+      state.messages = msgs.filter((m) => m && typeof m.text === "string" && ["user", "assistant", "system"].includes(m.role)
+        && !isAdminMessage(m));
     }
+    save();
   } catch (e) { state.messages = []; }
+}
+
+// Drop every admin message and invalidate admin requests still in flight.
+function clearAdmin(invalidate = true) {
+  const had = state.messages.some(isAdminMessage);
+  if (invalidate) state.epoch++;
+  state.messages = state.messages.filter((m) => !isAdminMessage(m));
+  save();
+  if (had || invalidate) render();
 }
 
 // ---------- markdown subset ----------
@@ -273,7 +298,10 @@ function messageNode(m, idx) {
 function render() {
   const box = $("messages");
   box.replaceChildren();
-  state.messages.forEach((m, i) => box.append(messageNode(m, i)));
+  state.messages.forEach((m, i) => {
+    if (isAdminMessage(m) && !state.admin) return;
+    box.append(messageNode(m, i));
+  });
   $("empty").hidden = state.messages.length > 0;
 }
 
@@ -299,21 +327,40 @@ async function ask(text) {
   const q = (text !== undefined ? text : $("q").value).trim();
   if (!q || state.busy) return;
   state.busy = true;
+  await initialStatus;
+  if (logoutRequest) await logoutRequest;
   $("send").disabled = true;
   $("q").value = "";
   grow();
+  const epoch = state.epoch;
+  const askedAsAdmin = state.admin;
   state.messages.push({ role: "user", text: q });
-  const pending = { role: "assistant", text: "", pending: true };
+  const pending = { role: "assistant", text: "", pending: true, admin: askedAsAdmin };
   state.messages.push(pending);
   render(); scrollToEnd();
   try {
     const d = await api("ask", { q });
-    pending.pending = false;
-    pending.text = String(d.answer || "");
-    pending.sources = Array.isArray(d.sources) ? d.sources : [];
     if (typeof d.remaining === "number") setQuota(d.remaining);
+    const sources = Array.isArray(d.sources) ? d.sources : [];
+    const adminAnswer = askedAsAdmin || state.admin || hasPrivateSources({ sources });
+    if (epoch !== state.epoch || (adminAnswer && !state.admin)) {
+      // The session changed while waiting: discard the answer instead of showing it.
+      state.messages = state.messages.filter((m) => m !== pending);
+      if (epoch !== state.epoch || adminAnswer) {
+        state.messages.push({ role: "system", text: "The answer was discarded because the admin session changed." });
+      }
+    } else {
+      pending.pending = false;
+      pending.admin = adminAnswer;
+      pending.text = String(d.answer || "");
+      pending.sources = sources;
+    }
   } catch (e) {
     state.messages = state.messages.filter((m) => m !== pending);
+    if (epoch !== state.epoch) {
+      state.messages.push({ role: "system", text: "The request ended because the admin session changed." });
+      return;
+    }
     let msg = e.message;
     if (e.status === 429) msg = "Limit reached: " + e.message;
     if (e.status === 503) msg = "The server is busy. Please try again in a moment.";
@@ -333,7 +380,9 @@ function setQuota(n) {
 // ---------- status, admin ----------
 
 function applyStatus(d) {
-  state.admin = !!d.admin;
+  const wasAdmin = state.admin;
+  state.admin = d.admin === true;
+  if (!state.admin) clearAdmin(wasAdmin || state.messages.some(isAdminMessage));
   state.adminEnabled = !!d.admin_enabled;
   state.files = Array.isArray(d.files) ? d.files : [];
   if (typeof d.remaining === "number") setQuota(d.remaining);
@@ -351,7 +400,20 @@ function applyStatus(d) {
 }
 
 async function refresh() {
-  try { applyStatus(await api("status")); } catch (e) { /* header stays as is */ }
+  const seq = ++state.statusSeq;
+  const epoch = state.epoch;
+  try {
+    const d = await api("status");
+    // ignore a status reply that is older than a newer request or a logout
+    if (seq !== state.statusSeq || epoch !== state.epoch) return;
+    applyStatus(d);
+  } catch (e) {
+    // fail closed: remove admin content if the session cannot be confirmed
+    if (seq !== state.statusSeq || epoch !== state.epoch) return;
+    if (state.admin || state.messages.some(isAdminMessage)) {
+      applyStatus({ admin: false, admin_enabled: state.adminEnabled, files: state.files });
+    }
+  }
 }
 
 function setPop(open) {
@@ -444,7 +506,29 @@ $("loginform").addEventListener("submit", async (e) => {
     $("adminmsg").textContent = err.status === 403 ? "Wrong password." : err.message;
   }
 });
-$("logout").onclick = async () => { await api("logout", {}); await refresh(); setPop(false); };
+let logoutRequest = null;
+$("logout").onclick = async () => {
+  // Clear the page and storage first, even if the logout request fails.
+  state.epoch++;
+  state.statusSeq++;
+  applyStatus({ admin: false, admin_enabled: state.adminEnabled, files: state.files });
+  clearAdmin(false);
+  render();
+  setPop(false);
+  logoutRequest = (async () => {
+    try {
+      await api("logout", {});
+    } catch (e) {
+      addSystem("Logout failed: " + e.message);
+    } finally {
+      logoutRequest = null;
+    }
+  })();
+  await logoutRequest;
+  await refresh();
+};
+
+let initialStatus = Promise.resolve();
 
 $("theme").onclick = () => {
   const next = isDark() ? "light" : "dark";
@@ -458,4 +542,10 @@ load();
 render();
 grow();
 updateThemeButton();
-refresh();
+initialStatus = refresh();
+
+// Recheck the session when the tab is shown again, in case it expired.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && !logoutRequest) refresh();
+});
+window.addEventListener("pageshow", (e) => { if (e.persisted) refresh(); });
