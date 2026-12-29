@@ -1,90 +1,461 @@
-// All user and model text goes through textContent; nothing is parsed as HTML.
+// Linux RAG chat UI. All user, model and server text is written with textContent
+// or text nodes; nothing is parsed as HTML.
+"use strict";
+
 const $ = (id) => document.getElementById(id);
+const STORE = "rag_chat_v1";
+const MAX_STORED = 60;
+
+const state = {
+  messages: [],   // {role: "user"|"assistant"|"system", text, sources?, pending?}
+  admin: false,
+  adminEnabled: true,
+  files: [],
+  busy: false,
+};
+
+// ---------- API ----------
 
 async function api(path, body) {
   const opt = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
   const r = await fetch("api/" + path, { credentials: "same-origin", ...opt });
   let d = {};
-  try { d = await r.json(); } catch (e) { d = { error: "bad response (" + r.status + ")" }; }
-  if (!r.ok) throw new Error(d.error || "error " + r.status);
+  try { d = await r.json(); } catch (e) { d = { error: "Bad response from the server (" + r.status + ")." }; }
+  if (!r.ok) {
+    const err = new Error(d.error || "Request failed (" + r.status + ").");
+    err.status = r.status;
+    throw err;
+  }
   return d;
 }
 
-function setStatus(t) { $("status").textContent = t; }
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
 
-function renderSources(list) {
-  const ol = $("sources");
-  ol.replaceChildren();
-  for (const s of list || []) {
-    const li = document.createElement("li");
+// ---------- storage ----------
+
+function save() {
+  try {
+    const msgs = state.messages.filter((m) => !m.pending).slice(-MAX_STORED);
+    sessionStorage.setItem(STORE, JSON.stringify(msgs));
+  } catch (e) { /* storage full or blocked: conversation just won't survive reload */ }
+}
+
+function load() {
+  try {
+    const raw = sessionStorage.getItem(STORE);
+    const msgs = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(msgs)) {
+      state.messages = msgs.filter((m) => m && typeof m.text === "string" && ["user", "assistant", "system"].includes(m.role));
+    }
+  } catch (e) { state.messages = []; }
+}
+
+// ---------- markdown subset ----------
+
+const INLINE = /(`+)([\s\S]*?[^`])\1(?!`)|\[(\d{1,3})\]|\*\*([^*\n]+?)\*\*|__([^_\n]+?)__/g;
+
+function citeChip(n, sources) {
+  const b = el("button", "cite", String(n));
+  b.type = "button";
+  const src = (sources || []).find((s) => s.n === n);
+  b.title = src ? "Source " + n + ": " + src.label : "Source " + n;
+  b.setAttribute("aria-label", b.title);
+  b.dataset.n = String(n);
+  return b;
+}
+
+function inline(text, parent, sources) {
+  let last = 0;
+  INLINE.lastIndex = 0;
+  let m;
+  while ((m = INLINE.exec(text)) !== null) {
+    if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
+    if (m[1] !== undefined) {
+      parent.append(el("code", "", m[2].trim()));
+    } else if (m[3] !== undefined) {
+      parent.append(citeChip(Number(m[3]), sources));
+    } else {
+      parent.append(el("strong", "", m[4] !== undefined ? m[4] : m[5]));
+    }
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+}
+
+function codeBlock(code) {
+  const wrap = el("div", "codeblock");
+  const pre = el("pre");
+  pre.append(el("code", "", code));
+  const btn = el("button", "copy", "Copy");
+  btn.type = "button";
+  btn.setAttribute("aria-label", "Copy code");
+  btn.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      btn.textContent = "Copied";
+    } catch (e) {
+      btn.textContent = "Copy failed";
+    }
+    setTimeout(() => { btn.textContent = "Copy"; }, 1500);
+  };
+  wrap.append(pre, btn);
+  return wrap;
+}
+
+const FENCE = /^\s*(```|~~~)\s*([\w+-]*)\s*$/;
+
+function renderMarkdown(text, sources) {
+  const root = el("div", "md");
+  const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
+  let i = 0;
+  let para = [];
+  const flushPara = () => {
+    if (!para.length) return;
+    const p = el("p");
+    inline(para.join("\n"), p, sources);
+    root.append(p);
+    para = [];
+  };
+  while (i < lines.length) {
+    const line = lines[i];
+    const fence = line.match(FENCE);
+    if (fence) {
+      flushPara();
+      const buf = [];
+      i++;
+      while (i < lines.length && !new RegExp("^\\s*" + fence[1] + "\\s*$").test(lines[i])) buf.push(lines[i++]);
+      i++; // closing fence, if any
+      root.append(codeBlock(buf.join("\n")));
+      continue;
+    }
+    if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(lines[i + 1])) {
+      flushPara();
+      const cells = (l) => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+      const table = el("table", "mdtable");
+      const hr = el("tr");
+      for (const c of cells(line)) { const th = el("th"); inline(c, th, sources); hr.append(th); }
+      const thead = el("thead"); thead.append(hr); table.append(thead);
+      const tb = el("tbody");
+      i += 2;
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) {
+        const tr = el("tr");
+        for (const c of cells(lines[i])) { const td = el("td"); inline(c, td, sources); tr.append(td); }
+        tb.append(tr);
+        i++;
+      }
+      table.append(tb);
+      const wrap = el("div", "tablewrap");
+      wrap.append(table);
+      root.append(wrap);
+      continue;
+    }
+    const h = line.match(/^\s{0,3}(#{1,4})\s+(.*?)\s*#*\s*$/);
+    if (h) {
+      flushPara();
+      const node = el("h" + Math.min(4, h[1].length + 1));
+      inline(h[2], node, sources);
+      root.append(node);
+      i++;
+      continue;
+    }
+    const li = line.match(/^\s*([-*+]|\d{1,3}[.)])\s+(.*)$/);
+    if (li) {
+      flushPara();
+      const ordered = /\d/.test(li[1]);
+      const list = el(ordered ? "ol" : "ul");
+      while (i < lines.length) {
+        const m = lines[i].match(/^\s*([-*+]|\d{1,3}[.)])\s+(.*)$/);
+        if (!m || /\d/.test(m[1]) !== ordered) break;
+        const item = el("li");
+        inline(m[2], item, sources);
+        // indented continuation lines belong to the same item
+        while (i + 1 < lines.length && /^\s{2,}\S/.test(lines[i + 1]) && !/^\s*([-*+]|\d{1,3}[.)])\s+/.test(lines[i + 1])) {
+          item.append(document.createTextNode(" "));
+          inline(lines[++i].trim(), item, sources);
+        }
+        list.append(item);
+        i++;
+      }
+      root.append(list);
+      continue;
+    }
+    if (!line.trim()) { flushPara(); i++; continue; }
+    para.push(line);
+    i++;
+  }
+  flushPara();
+  return root;
+}
+
+// ---------- sources ----------
+
+const CORPORA = ["cmd", "live", "prod", "upload", "sys", "kdocs", "man", "src"];
+
+function renderSources(list, msgId) {
+  const d = el("details", "sources");
+  d.append(el("summary", "", "Sources (" + list.length + ")"));
+  const ol = el("ol");
+  for (const s of list) {
+    const li = el("li");
     li.value = s.n;
-    const tag = document.createElement("span");
-    tag.className = "tag " + s.corpus;
-    tag.textContent = s.corpus;
-    li.append(tag);
-    if (s.url && s.url.startsWith("https://")) {
-      const a = document.createElement("a");
+    li.id = msgId + "-src-" + s.n;
+    const corpus = CORPORA.includes(s.corpus) ? s.corpus : "other";
+    li.append(el("span", "tag " + corpus, s.corpus));
+    const label = String(s.label || "");
+    if (s.corpus === "cmd") {
+      const m = label.match(/^(.*) \(cmd, ran (.*)\)$/);
+      li.append(el("code", "", m ? m[1] : label));
+      if (m) li.append(document.createTextNode(" (cmd, ran " + m[2] + ")"));
+    } else if (s.url && String(s.url).startsWith("https://")) {
+      const a = el("a", "", label);
       a.href = s.url; a.target = "_blank"; a.rel = "noopener noreferrer";
-      a.textContent = s.label;
       li.append(a);
     } else {
-      li.append(document.createTextNode(s.label));
+      li.append(document.createTextNode(label));
     }
     ol.append(li);
   }
+  d.append(ol);
+  return d;
 }
 
-async function ask() {
-  const q = $("q").value.trim();
-  if (!q) return;
-  $("ask").disabled = true;
-  $("answer").textContent = "";
-  renderSources([]);
-  setStatus("thinking…");
+function showSource(msgNode, n) {
+  const d = msgNode.querySelector("details.sources");
+  if (!d) return;
+  d.open = true;
+  const li = d.querySelector('li[value="' + Number(n) + '"]');
+  if (!li) return;
+  for (const x of d.querySelectorAll("li.hl")) x.classList.remove("hl");
+  li.classList.add("hl");
+  li.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+// ---------- messages ----------
+
+function messageNode(m, idx) {
+  const id = "m" + idx;
+  const row = el("div", "msg " + m.role);
+  if (m.role === "user") {
+    row.append(el("div", "bubble", m.text));
+    return row;
+  }
+  if (m.role === "system") {
+    const b = el("div", "bubble", m.text);
+    b.setAttribute("role", "status");
+    row.append(b);
+    return row;
+  }
+  row.append(el("div", "avatar", ">_"));
+  const b = el("div", "bubble");
+  if (m.pending) {
+    const t = el("div", "typing");
+    t.setAttribute("aria-label", "Thinking");
+    t.append(el("span"), el("span"), el("span"));
+    b.append(t);
+  } else {
+    b.append(renderMarkdown(m.text, m.sources));
+    if (m.sources && m.sources.length) b.append(renderSources(m.sources, id));
+  }
+  row.append(b);
+  row.dataset.id = id;
+  b.addEventListener("click", (e) => {
+    const c = e.target.closest && e.target.closest("button.cite");
+    if (c) showSource(row, c.dataset.n);
+  });
+  return row;
+}
+
+function render() {
+  const box = $("messages");
+  box.replaceChildren();
+  state.messages.forEach((m, i) => box.append(messageNode(m, i)));
+  $("empty").hidden = state.messages.length > 0;
+}
+
+function scrollToEnd() {
+  const s = $("scroll");
+  s.scrollTop = s.scrollHeight;
+}
+
+function addSystem(text) {
+  state.messages.push({ role: "system", text });
+  render(); save(); scrollToEnd();
+}
+
+// ---------- asking ----------
+
+function grow() {
+  const q = $("q");
+  q.style.height = "auto";
+  q.style.height = Math.min(q.scrollHeight, 200) + "px";
+}
+
+async function ask(text) {
+  const q = (text !== undefined ? text : $("q").value).trim();
+  if (!q || state.busy) return;
+  state.busy = true;
+  $("send").disabled = true;
+  $("q").value = "";
+  grow();
+  state.messages.push({ role: "user", text: q });
+  const pending = { role: "assistant", text: "", pending: true };
+  state.messages.push(pending);
+  render(); scrollToEnd();
   try {
     const d = await api("ask", { q });
-    $("answer").textContent = d.answer;
-    renderSources(d.sources);
-    setStatus(d.remaining + " questions left today");
+    pending.pending = false;
+    pending.text = String(d.answer || "");
+    pending.sources = Array.isArray(d.sources) ? d.sources : [];
+    if (typeof d.remaining === "number") setQuota(d.remaining);
   } catch (e) {
-    setStatus("");
-    $("answer").textContent = e.message;
+    state.messages = state.messages.filter((m) => m !== pending);
+    let msg = e.message;
+    if (e.status === 429) msg = "Limit reached: " + e.message;
+    if (e.status === 503) msg = "The server is busy. Please try again in a moment.";
+    state.messages.push({ role: "system", text: msg });
   } finally {
-    $("ask").disabled = false;
+    state.busy = false;
+    $("send").disabled = false;
+    render(); save(); scrollToEnd();
+    $("q").focus();
   }
 }
 
+function setQuota(n) {
+  $("quota").textContent = n + " question" + (n === 1 ? "" : "s") + " left today";
+}
+
+// ---------- status, admin ----------
+
+function applyStatus(d) {
+  state.admin = !!d.admin;
+  state.adminEnabled = !!d.admin_enabled;
+  state.files = Array.isArray(d.files) ? d.files : [];
+  if (typeof d.remaining === "number") setQuota(d.remaining);
+  $("adminbtn").classList.toggle("admin", state.admin);
+  $("adminlabel").textContent = state.admin ? "Admin" : "Public";
+  $("livegroup").hidden = !state.admin;
+  $("livehint").hidden = state.admin;
+  $("loginform").hidden = state.admin || !state.adminEnabled;
+  $("logout").hidden = !state.admin;
+  $("adminhelp").textContent = state.admin
+    ? "You are logged in as admin. Live server data and command output can be cited."
+    : (state.adminEnabled ? "Admins can also search this server's live, redacted logs, configs, health and command output."
+                          : "Admin login is not configured.");
+  renderChips();
+}
+
 async function refresh() {
+  try { applyStatus(await api("status")); } catch (e) { /* header stays as is */ }
+}
+
+function setPop(open) {
+  $("adminpop").hidden = !open;
+  $("adminbtn").setAttribute("aria-expanded", String(open));
+  if (open && !$("loginform").hidden) $("pw").focus();
+}
+
+// ---------- uploads ----------
+
+function renderChips() {
+  const box = $("chips");
+  box.replaceChildren();
+  for (const name of state.files) {
+    const chip = el("span", "chip");
+    chip.append(el("span", "name", name));
+    const x = el("button", "", "\u00d7");
+    x.type = "button";
+    x.setAttribute("aria-label", "Remove attachment " + name);
+    x.title = state.files.length > 1 ? "Remove all attachments" : "Remove attachment";
+    x.onclick = clearUploads;
+    chip.append(x);
+    box.append(chip);
+  }
+}
+
+async function clearUploads() {
   try {
-    const d = await api("status");
-    $("adminstate").textContent = d.admin ? "logged in as admin" : (d.admin_enabled ? "" : "admin login not configured");
-    $("admin-examples").hidden = !d.admin;
-    $("files").textContent = d.files.length ? "Uploaded: " + d.files.join(", ") : "";
-    setStatus(d.remaining + " questions left today");
-  } catch (e) { setStatus(e.message); }
+    await api("upload/clear", {});
+    state.files = [];
+    renderChips();
+  } catch (e) { addSystem(e.message); }
 }
 
-$("ask").onclick = ask;
-$("q").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) ask(); });
-for (const root of ["examples", "admin-examples"]) {
-  for (const b of $(root).querySelectorAll("button")) b.onclick = () => { $("q").value = b.textContent; ask(); };
-}
-
-$("file").onchange = async () => {
-  const f = $("file").files[0];
+async function upload(f) {
   if (!f) return;
-  if (f.size > 1000000) { $("files").textContent = "File too large (max 1 MB)."; return; }
+  if (f.size > 1000000) { addSystem("File too large (max 1 MB)."); return; }
   try {
     const text = await f.text();
     const d = await api("upload", { name: f.name, text });
-    $("files").textContent = "Uploaded: " + d.files.join(", ");
-  } catch (e) { $("files").textContent = e.message; }
-  $("file").value = "";
+    state.files = d.files || [];
+    renderChips();
+  } catch (e) { addSystem("Upload failed: " + e.message); }
+}
+
+// ---------- theme ----------
+
+function isDark() {
+  const t = document.documentElement.dataset.theme;
+  if (t) return t === "dark";
+  return window.matchMedia("(prefers-color-scheme: dark)").matches;
+}
+
+function updateThemeButton() {
+  $("theme").setAttribute("aria-label", isDark() ? "Switch to light theme" : "Switch to dark theme");
+}
+
+// ---------- wiring ----------
+
+$("composer").addEventListener("submit", (e) => { e.preventDefault(); ask(); });
+$("q").addEventListener("input", grow);
+$("q").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(); }
+});
+for (const b of document.querySelectorAll(".cards button")) {
+  b.onclick = () => ask(b.textContent);
+}
+$("newchat").onclick = () => {
+  state.messages = [];
+  try { sessionStorage.removeItem(STORE); } catch (e) {}
+  render();
+  $("q").focus();
 };
-$("clear").onclick = async () => { await api("upload/clear", {}); refresh(); };
-$("login").onclick = async () => {
-  try { await api("login", { password: $("pw").value }); $("pw").value = ""; } catch (e) { $("adminstate").textContent = e.message; return; }
-  refresh();
+$("attach").onclick = () => $("file").click();
+$("file").onchange = () => { const f = $("file").files[0]; $("file").value = ""; upload(f); };
+
+$("adminbtn").onclick = (e) => { e.stopPropagation(); setPop($("adminpop").hidden); };
+$("adminpop").addEventListener("click", (e) => e.stopPropagation());
+document.addEventListener("click", () => setPop(false));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") setPop(false); });
+$("loginform").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("adminmsg").textContent = "";
+  try {
+    await api("login", { password: $("pw").value });
+    $("pw").value = "";
+    await refresh();
+    setPop(false);
+  } catch (err) {
+    $("adminmsg").textContent = err.status === 403 ? "Wrong password." : err.message;
+  }
+});
+$("logout").onclick = async () => { await api("logout", {}); await refresh(); setPop(false); };
+
+$("theme").onclick = () => {
+  const next = isDark() ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("rag_theme", next); } catch (e) {}
+  updateThemeButton();
 };
-$("logout").onclick = async () => { await api("logout", {}); refresh(); };
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", updateThemeButton);
+
+load();
+render();
+grow();
+updateThemeButton();
 refresh();
