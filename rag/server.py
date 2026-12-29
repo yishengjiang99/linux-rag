@@ -20,6 +20,7 @@ MODEL = os.environ.get("RAG_MODEL", "grok-4.20-0309-non-reasoning")
 MAX_TOKENS = int(os.environ.get("RAG_MAX_TOKENS", "700"))
 CONTEXT_CHARS = 14000
 SOURCE_CHARS = 2000
+ACCESS_SOURCE_CHARS = 6000
 MAX_Q = 2000
 UPLOAD_MAX = 1_000_000
 UPLOAD_FILES = 3
@@ -91,7 +92,10 @@ def source_label(h):
 def build_prompt(q, hits):
     parts, sources, used = [], [], 0
     for h in hits:
-        body = h["body"][:SOURCE_CHARS]
+        # access-log reports hold 20 paths and 20 entries
+        cap = ACCESS_SOURCE_CHARS if h["corpus"] == "cmd" and h.get("title") in (
+            "cmd nginx_access", "cmd nginx_5xx") else SOURCE_CHARS
+        body = h["body"][:cap]
         if used + len(body) > CONTEXT_CHARS:
             continue
         used += len(body)
