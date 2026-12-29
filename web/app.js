@@ -320,8 +320,19 @@ function addSystem(text) {
 
 function grow() {
   const q = $("q");
-  q.style.height = "auto";
-  q.style.height = Math.min(q.scrollHeight, 200) + "px";
+  const max = Math.floor(window.innerHeight * 0.4);
+  q.style.minHeight = "0";
+  q.style.height = "0";
+  // Chrome can omit the bottom padding from a textarea's scrollHeight.
+  const content = q.scrollHeight + parseFloat(getComputedStyle(q).paddingBottom);
+  q.style.minHeight = "";
+  const height = Math.min(Math.max(content, 78), max);
+  q.style.height = height + "px";
+  q.style.overflowY = content > max ? "auto" : "hidden";
+}
+
+function focusComposer() {
+  $("q").focus({ preventScroll: true });
 }
 
 async function ask(text) {
@@ -330,10 +341,12 @@ async function ask(text) {
   state.busy = true;
   await initialStatus;
   if (logoutRequest) await logoutRequest;
+  if (resetRequest) await resetRequest;
   $("send").disabled = true;
   $("q").value = "";
   grow();
   const epoch = state.epoch;
+  const chat = state.chat || 0;
   const askedAsAdmin = state.admin;
   const userMsg = { role: "user", text: q, admin: askedAsAdmin };
   state.messages.push(userMsg);
@@ -342,6 +355,7 @@ async function ask(text) {
   render(); scrollToEnd();
   try {
     const d = await api("ask", { q });
+    if (chat !== (state.chat || 0)) return;
     if (typeof d.remaining === "number") setQuota(d.remaining);
     const sources = Array.isArray(d.sources) ? d.sources : [];
     const adminAnswer = askedAsAdmin || state.admin || hasPrivateSources({ sources });
@@ -362,6 +376,7 @@ async function ask(text) {
       }
     }
   } catch (e) {
+    if (chat !== (state.chat || 0)) return;
     state.messages = state.messages.filter((m) => m !== pending);
     if (epoch !== state.epoch) {
       state.messages.push({ role: "system", text: "The request ended because the admin session changed." });
@@ -375,7 +390,7 @@ async function ask(text) {
     state.busy = false;
     $("send").disabled = false;
     render(); save(); scrollToEnd();
-    $("q").focus();
+    focusComposer();
   }
 }
 
@@ -481,18 +496,37 @@ function updateThemeButton() {
 
 $("composer").addEventListener("submit", (e) => { e.preventDefault(); ask(); });
 $("q").addEventListener("input", grow);
+$("q").addEventListener("paste", () => setTimeout(grow, 0));
+window.addEventListener("resize", grow);
 $("q").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(); }
 });
 for (const b of document.querySelectorAll(".cards button")) {
-  b.onclick = () => ask(b.textContent);
+  b.onclick = () => {
+    if (state.busy) return;
+    $("q").value = b.textContent;
+    grow();
+    ask(b.textContent);
+  };
 }
+let resetRequest = null;
 $("newchat").onclick = async () => {
-  state.messages = [];
-  try { sessionStorage.removeItem(STORE); } catch (e) {}
-  render();
-  $("q").focus();
-  try { await api("chat/reset", {}); } catch (e) { /* the page is already cleared */ }
+  if (resetRequest) return resetRequest;
+  resetRequest = (async () => {
+    try {
+      await api("chat/reset", {});
+      state.chat = (state.chat || 0) + 1;
+      state.messages = [];
+      try { sessionStorage.removeItem(STORE); } catch (e) {}
+      render();
+      focusComposer();
+    } catch (e) {
+      addSystem("Could not start a new chat: " + e.message);
+    } finally {
+      resetRequest = null;
+    }
+  })();
+  await resetRequest;
 };
 $("attach").onclick = () => $("file").click();
 $("file").onchange = () => { const f = $("file").files[0]; $("file").value = ""; upload(f); };
@@ -550,6 +584,8 @@ render();
 grow();
 updateThemeButton();
 initialStatus = refresh();
+
+if (!window.matchMedia("(pointer: coarse)").matches) focusComposer();
 
 // Recheck the session when the tab is shown again, in case it expired.
 document.addEventListener("visibilitychange", () => {

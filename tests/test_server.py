@@ -18,7 +18,7 @@ from rag import grok, server  # noqa: E402
 PROMPTS = []
 
 
-def fake_chat(messages, model, max_tokens):
+def fake_chat(messages, model, max_tokens, timeout=60):
     PROMPTS.append(messages[1]["content"])
     return "answer <b>[1]</b>", {"total_tokens": 1}
 

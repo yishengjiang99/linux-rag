@@ -240,13 +240,14 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .chip button:hover { background: var(--panel-2); color: var(--text); }
 .composer {
   max-width: 820px; margin: 0 auto; display: flex; align-items: flex-end; gap: 6px;
-  background: var(--panel); border: 1px solid var(--border); border-radius: 18px; padding: 6px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 18px; padding: 8px;
   box-shadow: var(--shadow);
 }
 .composer:focus-within { border-color: var(--accent); }
 .composer textarea {
-  flex: 1; min-width: 0; resize: none; border: 0; background: transparent; padding: 8px 4px;
-  max-height: 200px; line-height: 1.45; outline: none;
+  flex: 1; min-width: 0; resize: none; border: 0; background: transparent; padding: 10px 8px;
+  font-size: 16px; line-height: 1.45; min-height: 78px; max-height: 40vh; max-height: 40dvh;
+  overflow-y: auto; overflow-wrap: anywhere; outline: none;
 }
 .composer textarea:focus-visible { box-shadow: none; }
 .send {
@@ -365,7 +366,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.4 11.05 12.25 20.2a6 6 0 0 1-8.49-8.49l9.2-9.19a4 4 0 0 1 5.65 5.66l-9.2 9.19a2 2 0 0 1-2.82-2.83l8.49-8.48"/></svg>
       </button>
       <label for="q" class="sr-only">Your question</label>
-      <textarea id="q" rows="1" maxlength="2000" placeholder="Ask about Linux…"></textarea>
+      <textarea id="q" rows="3" maxlength="2000" placeholder="Ask about Linux…"></textarea>
       <button id="send" class="send" type="submit" aria-label="Send" title="Send (Enter)">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
       </button>

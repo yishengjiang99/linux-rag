@@ -1,8 +1,10 @@
+import json
 import os
 import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 from rag.index import write_db
 
@@ -58,7 +60,7 @@ class MemoryTest(unittest.TestCase):
     def tearDown(self):
         grok.chat = self._orig
 
-    def fake(self, messages, model, max_tokens):
+    def fake(self, messages, model, max_tokens, timeout=60):
         system = messages[0]["content"]
         user = messages[1]["content"]
         kind = "answer"
@@ -204,6 +206,89 @@ class MemoryTest(unittest.TestCase):
         joined = "\n".join(c["user"] for c in self.calls)
         self.assertNotIn("ADMIN_SECRET", joined)
 
+
+    def interrupt_answer(self, action, cookie, ip):
+        original = grok.chat
+
+        def interrupted(messages, model, max_tokens, timeout=60):
+            result = original(messages, model, max_tokens, timeout=timeout)
+            system = messages[0]["content"]
+            if not system.startswith("Rewrite") and not system.startswith("Update a short"):
+                grok.chat = original
+                st, d, _, _ = self.req("POST", "/rag/api/" + action, {}, cookie=cookie, ip=ip)
+                self.assertEqual(st, 200, d)
+            return result
+
+        grok.chat = interrupted
+
+    def test_logout_during_followup_drops_admin_derived_answer(self):
+        ip = "198.51.100.89"
+        _, _, ck, _ = self.req("POST", "/rag/api/login", {"password": "correct-horse-battery"}, ip=ip)
+        self.mode["answer"] = "ADMIN_SECRET_FIRST"
+        self.assertEqual(self.ask("admin question about pipes", cookie=ck, ip=ip)[0], 200)
+
+        self.mode["answer"] = "ADMIN_SECRET_FOLLOWUP"
+        self.mode["rewrite"] = "pipe with flags ADMIN_SECRET_QUERY"
+        with unittest.mock.patch.object(server.index, "search", return_value=[
+            {"corpus": "man", "path": "man2/pipe.2", "loc": "", "title": "pipe(2)",
+             "body": "pipe2 creates a pipe", "score": -1}
+        ]):
+            self.interrupt_answer("logout", ck, ip)
+            st, d, _, _ = self.ask("more details", cookie=ck, ip=ip)
+        self.assertEqual(st, 409, d)
+        self.assertIn("ADMIN_SECRET_FIRST", self.calls[-1]["user"])
+        self.assertNotIn("answer", d)
+        self.assertNotIn("search_query", d)
+        s = self.session_of(ck)
+        self.assertFalse(s["admin"])
+        self.assertEqual(s["recent"], [])
+        self.assertEqual(s["pending"], [])
+        self.assertEqual(s["summary"], "")
+
+        self.calls.clear()
+        self.mode["answer"] = "public answer"
+        st, d, _, _ = self.ask("more details", cookie=ck, ip=ip)
+        self.assertEqual(st, 200, d)
+        self.assertNotIn("ADMIN_SECRET", json.dumps(self.calls))
+
+    def test_logout_during_first_admin_answer_then_login_drops_answer(self):
+        ip = "198.51.100.90"
+        _, _, ck, _ = self.req("POST", "/rag/api/login", {"password": "correct-horse-battery"}, ip=ip)
+        self.mode["answer"] = "ADMIN_SECRET_FIRST"
+        original = grok.chat
+
+        def interrupted(messages, model, max_tokens, timeout=60):
+            result = original(messages, model, max_tokens, timeout=timeout)
+            self.assertEqual(self.req("POST", "/rag/api/logout", {}, cookie=ck, ip=ip)[0], 200)
+            self.assertEqual(self.req("POST", "/rag/api/login", {"password": "correct-horse-battery"},
+                                      cookie=ck, ip=ip)[0], 200)
+            return result
+
+        grok.chat = interrupted
+        st, d, _, _ = self.ask("admin question about pipes", cookie=ck, ip=ip)
+        self.assertEqual(st, 409, d)
+        self.assertNotIn("ADMIN_SECRET", json.dumps(d))
+        self.assertEqual(self.session_of(ck)["recent"], [])
+
+    def test_reset_during_answer_does_not_restore_history(self):
+        ip = "198.51.100.91"
+        _, _, ck, _ = self.ask("c code on audio in linux", ip=ip)
+        self.mode["answer"] = "OLD_CONVERSATION_ANSWER"
+        self.interrupt_answer("chat/reset", ck, ip)
+        st, d, _, _ = self.ask("more details", cookie=ck, ip=ip)
+        self.assertEqual(st, 409, d)
+        self.assertNotIn("answer", d)
+        s = self.session_of(ck)
+        self.assertEqual(s["recent"], [])
+        self.assertEqual(s["pending"], [])
+        self.assertEqual(s["summary"], "")
+
+        self.calls.clear()
+        self.mode["answer"] = "new answer"
+        st, d, _, _ = self.ask("new question", cookie=ck, ip=ip)
+        self.assertEqual(st, 200, d)
+        self.assertNotIn("OLD_CONVERSATION_ANSWER", json.dumps(self.calls))
+        self.assertNotIn("Conversation so far:", self.calls[-1]["user"])
 
 if __name__ == "__main__":
     unittest.main()

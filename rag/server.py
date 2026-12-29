@@ -53,6 +53,7 @@ except (OSError, ValueError):
 index = Index(DATA)
 index_lock = threading.Lock()
 grok_slots = threading.BoundedSemaphore(4)
+memory_slots = threading.BoundedSemaphore(2)
 req_limit = Limiter(int(os.environ.get("RAG_REQ_PER_MIN", "40")))
 login_limit = Limiter(5)
 upload_limit = Limiter(10)
@@ -173,18 +174,24 @@ def snapshot_history(s):
 
 
 def small_chat(messages, max_tokens, label):
-    if not grok_slots.acquire(timeout=8):
+    # Separate from answer slots so history calls cannot block answers.
+    if not memory_slots.acquire(timeout=1 if label == "rewrite" else 8):
         raise TimeoutError("busy")
     try:
-        text, usage = grok.chat(messages, MODEL, max_tokens)
+        text, usage = grok.chat(messages, MODEL, max_tokens, timeout=5 if label == "rewrite" else 15)
     finally:
-        grok_slots.release()
+        memory_slots.release()
     print(f"{label} tokens={usage.get('total_tokens')}", flush=True)
     return text
 
 
-def rewrite_query(s, q):
-    hist = snapshot_history(s)
+def history_admin(h):
+    return bool(h["summary_admin"] or any(t.get("admin") for t in h["recent"] + h["pending"]))
+
+
+def rewrite_query(s, q, hist=None):
+    if hist is None:
+        hist = snapshot_history(s)
     if not memory.has_history(hist) or memory.clearly_standalone(q):
         return q, False
     try:
@@ -370,8 +377,12 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/logout":
                 s, _ = self.session()
                 if s:
-                    s["admin"] = False
-                    sync_privacy(s)
+                    with session_lock(s):
+                        changed = bool(s["admin"])
+                        s["admin"] = False
+                        if changed:
+                            s["conv_gen"] += 1
+                        memory.drop_admin_history(s)
                 return self.send(200, {"ok": True})
             if p == "/api/chat/reset":
                 s, hdr = self.session()
@@ -394,12 +405,19 @@ class Handler(BaseHTTPRequestHandler):
         why = ask_cap.take(ip)
         if why:
             return self.err(429, why)
+        with session_lock(s):
+            was_admin = bool(s["admin"])
+            if not was_admin:
+                memory.drop_admin_history(s)
+            gen = s["conv_gen"]
         finish_distill(s)
-        search_q, rewritten = rewrite_query(s, q)
+        rewrite_hist = snapshot_history(s)
+        search_q, rewritten = rewrite_query(s, q, rewrite_hist)
         hist = snapshot_history(s)
         history = memory.history_text(hist)
+        used_admin_history = history_admin(rewrite_hist) or history_admin(hist)
         live_hits, cmd_hits = [], []
-        if s["admin"]:
+        if was_admin:
             try:
                 cmd_hits = cmds.sources_for(search_q)
             except Exception as e:
@@ -409,7 +427,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 print(f"live collect error: {type(e).__name__}", flush=True)
         with index_lock:
-            hits = index.search(search_q, admin=s["admin"], uploads=s["db"], live=live_hits, cmds=cmd_hits)
+            hits = index.search(search_q, admin=was_admin, uploads=s["db"], live=live_hits, cmds=cmd_hits)
         messages, sources = build_prompt(q, hits, history)
         if not grok_slots.acquire(timeout=20):
             return self.err(503, "busy, try again")
@@ -420,12 +438,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.err(502, "model call failed, try again")
         finally:
             grok_slots.release()
-        print(f"ask ok tokens={usage.get('total_tokens')} sources={len(sources)} admin={s['admin']}", flush=True)
-        admin_turn = memory.turn_is_admin(s["admin"], sources)
+        admin_turn = memory.turn_is_admin(was_admin or used_admin_history, sources)
+        print(f"ask ok tokens={usage.get('total_tokens')} sources={len(sources)} admin={admin_turn}", flush=True)
         with session_lock(s):
             if not s.get("admin"):
                 memory.drop_admin_history(s)
-            aged = memory.remember(s, {"q": q, "answer": answer, "admin": admin_turn}, s["admin"])
+            stale = (gen != s["conv_gen"] or was_admin != bool(s["admin"])
+                     or (admin_turn and not s["admin"]))
+            aged = False
+            if not stale:
+                aged = memory.remember(s, {"q": q, "answer": answer, "admin": admin_turn}, s["admin"])
+        if stale:
+            return self.send(409, {"error": "The conversation or admin session changed. Ask again."}, extra=hdr)
         out = {"answer": answer, "sources": sources, "remaining": ask_cap.remaining(ip)}
         if rewritten:
             out["search_query"] = search_q
@@ -463,7 +487,8 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(0.5)
             return self.err(403, "wrong password")
         s, hdr = self.session(create=True)
-        s["admin"] = True
+        with session_lock(s):
+            s["admin"] = True
         self.send(200, {"ok": True, "admin": True}, extra=hdr)
 
 
