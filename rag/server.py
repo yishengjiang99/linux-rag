@@ -59,6 +59,7 @@ sessions = {}
 sessions_lock = threading.Lock()
 PAGE = (ROOT / "web" / "index.html").read_bytes()
 APP_JS = (ROOT / "web" / "app.js").read_bytes()
+THEME_JS = (ROOT / "web" / "theme.js").read_bytes()
 
 
 def source_label(h):
@@ -215,6 +216,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, PAGE, "text/html")
         if p == "/app.js":
             return self.send(200, APP_JS, "application/javascript")
+        if p == "/theme.js":
+            return self.send(200, THEME_JS, "application/javascript")
         if p == "/api/health":
             return self.send(200, {"ok": True, "corpora": sorted(index.dbs)})
         if p == "/api/status":
