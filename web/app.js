@@ -284,6 +284,7 @@ function messageNode(m, idx) {
     b.append(t);
   } else {
     b.append(renderMarkdown(m.text, m.sources));
+    if (m.searchQuery) b.append(el("div", "searchq", "Searching for: " + m.searchQuery));
     if (m.sources && m.sources.length) b.append(renderSources(m.sources, id));
   }
   row.append(b);
@@ -334,7 +335,8 @@ async function ask(text) {
   grow();
   const epoch = state.epoch;
   const askedAsAdmin = state.admin;
-  state.messages.push({ role: "user", text: q });
+  const userMsg = { role: "user", text: q, admin: askedAsAdmin };
+  state.messages.push(userMsg);
   const pending = { role: "assistant", text: "", pending: true, admin: askedAsAdmin };
   state.messages.push(pending);
   render(); scrollToEnd();
@@ -354,6 +356,10 @@ async function ask(text) {
       pending.admin = adminAnswer;
       pending.text = String(d.answer || "");
       pending.sources = sources;
+      if (adminAnswer) userMsg.admin = true;
+      if (typeof d.search_query === "string" && d.search_query && d.search_query !== q) {
+        pending.searchQuery = d.search_query;
+      }
     }
   } catch (e) {
     state.messages = state.messages.filter((m) => m !== pending);
@@ -481,11 +487,12 @@ $("q").addEventListener("keydown", (e) => {
 for (const b of document.querySelectorAll(".cards button")) {
   b.onclick = () => ask(b.textContent);
 }
-$("newchat").onclick = () => {
+$("newchat").onclick = async () => {
   state.messages = [];
   try { sessionStorage.removeItem(STORE); } catch (e) {}
   render();
   $("q").focus();
+  try { await api("chat/reset", {}); } catch (e) { /* the page is already cleared */ }
 };
 $("attach").onclick = () => $("file").click();
 $("file").onchange = () => { const f = $("file").files[0]; $("file").value = ""; upload(f); };
