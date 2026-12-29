@@ -125,6 +125,41 @@ class ServerTest(unittest.TestCase):
         finally:
             server.live.search = lambda q, **k: []
 
+    def test_cmd_sources_admin_only(self):
+        calls = []
+
+        def fake(q, runner=None):
+            calls.append(q)
+            return [{"title": "cmd tls_expiry", "path": "openssl x509 -noout -enddate -subject -in /etc/letsencrypt/live/x/fullchain.pem",
+                     "loc": "", "body": "CMDUNIQUEMARKER notAfter=Feb 14 17:03:39 2027 GMT", "score": 0,
+                     "corpus": "cmd", "ran_at": 1_000.0}]
+
+        orig = server.cmds.sources_for
+        server.cmds.sources_for = fake
+        try:
+            ip = "198.51.100.80"
+            st, d, _, _ = self.req("POST", "/rag/api/ask", {"q": "When do the TLS certs expire?"}, ip=ip)
+            self.assertEqual(st, 200, d)
+            self.assertEqual(calls, [])
+            self.assertNotIn("CMDUNIQUEMARKER", PROMPTS[-1])
+            self.assertFalse(any(s["corpus"] == "cmd" for s in d["sources"]))
+            st, _, ck, _ = self.req("POST", "/rag/api/login", {"password": "correct-horse-battery"}, ip=ip)
+            self.assertEqual(st, 200)
+            st, d, _, _ = self.req("POST", "/rag/api/ask", {"q": "When do the TLS certs expire?"}, cookie=ck, ip=ip)
+            self.assertEqual(st, 200, d)
+            self.assertEqual(calls, ["When do the TLS certs expire?"])
+            self.assertIn("CMDUNIQUEMARKER", PROMPTS[-1])
+            self.assertEqual(d["sources"][0]["corpus"], "cmd")
+            self.assertIn("(cmd, ran ", d["sources"][0]["label"])
+            self.assertIn("openssl x509 -noout -enddate", d["sources"][0]["label"])
+            self.req("POST", "/rag/api/logout", {}, cookie=ck, ip=ip)
+            calls.clear()
+            self.req("POST", "/rag/api/ask", {"q": "When do the TLS certs expire?"}, cookie=ck, ip=ip)
+            self.assertEqual(calls, [])
+            self.assertNotIn("CMDUNIQUEMARKER", PROMPTS[-1])
+        finally:
+            server.cmds.sources_for = orig
+
     def test_login_rate_limited(self):
 
         codes = [self.req("POST", "/rag/api/login", {"password": "x"}, ip="198.51.100.40")[0] for _ in range(7)]

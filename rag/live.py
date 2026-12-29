@@ -781,9 +781,16 @@ def _handle(conn):
             if not chunk:
                 return
             buf += chunk
-            if len(buf) > 64:
+            if len(buf) > 2048:
                 return
-        if not buf.startswith(b"PULL"):
+        line = buf.split(b"\n", 1)[0]
+        if line.startswith(b"CMD "):
+            from rag import cmds
+            raw = json.dumps(cmds.handle_request(line[4:].decode("utf-8", "replace")),
+                             separators=(",", ":")).encode()
+            conn.sendall(struct.pack("!I", len(raw)) + raw)
+            return
+        if line != b"PULL":
             return
         read_at, chunks = _cached_collect(collect_local, time.time)
         raw = json.dumps({"t": read_at, "chunks": chunks}, separators=(",", ":")).encode()

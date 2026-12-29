@@ -47,7 +47,8 @@ if [ ! -f /etc/linux-rag/live.env ]; then
 fi
 cp deploy/linux-rag.service deploy/linux-rag-live.service deploy/linux-rag-collect.service deploy/linux-rag-collect.timer /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now linux-rag-live.service   # root helper: redacted live reads at ask time
+systemctl enable linux-rag-live.service   # root helper: redacted live reads and cmd sources at ask time
+systemctl restart linux-rag-live.service   # restart so new helper code is loaded
 systemctl start linux-rag-collect.service   # admin index (root, read-only, redacted)
 systemctl enable --now linux-rag-collect.timer
 systemctl enable linux-rag.service

@@ -16,13 +16,38 @@ Ask questions about Linux and get answers that cite the man page, kernel doc or 
 - **What are the top 5xx paths in the last hour?** (admin) Live nginx access summary (status counts and top 5xx paths) plus the access-log tail.
 - **Is the disk or memory close to full?** (admin) Live health: memory from /proc/meminfo, `df -h` and inode use.
 - **Which services failed or got OOM-killed recently?** (admin) Live health (failed units, recent OOM kills) and journal warnings.
-- **When do the TLS certs expire?** (admin) Live health: nginx certificate expiry dates only.
+- **When do the TLS certs expire?** (admin) A `cmd` source runs `openssl x509 -noout -enddate -subject` on each Let's Encrypt cert and cites the dates.
 - **Any errors in the finalcut logs in the last hour?** (admin) Live journal for the finalcut unit (and last-hour warnings).
 - **What failed on the server last night?** (admin) Live and hourly journal warnings, failed units and the kernel log.
 - **Where in the kernel does X happen?** "Where does execve copy argv?", "How does the OOM killer pick a victim?"
 - **What does this /proc or /sys field mean?** "What does Dirty in /proc/meminfo mean?", "How do I read /proc/pressure/memory?", "What does vm.swappiness do?" Each answer puts a real sample of the file next to the proc(5) page or kernel doc section that explains it.
 - **What is this server actually set to?** (admin) "Is THP enabled on prod?", "What's net.core.somaxconn here?", "Which sysctl.d files override defaults?" These are answered from a live, redacted read of the server's own /proc, /sys and /etc at ask time (hourly index as fallback).
 - **Read your own config or log:** upload a systemd unit or nginx conf and ask what it does or why it breaks.
+
+## Command sources (admin only)
+
+Some questions are answered best by running a check, not by reading a file. For admin asks, keywords in the question pick from a fixed list of read-only command templates. The root live helper runs them and the redacted output becomes a `cmd` source, placed before live and prod sources. The label shows the exact command and the time it ran.
+
+| template | runs | picked when the question asks about |
+|---|---|---|
+| `tls_expiry` | `openssl x509 -noout -enddate -subject -in <cert>` for each `/etc/letsencrypt/live/*/fullchain.pem` (found by the helper, never taken from the question) | TLS/SSL certs expiring or renewal |
+| `disk` | `df -h` and `df -i` | disk, inodes, free space |
+| `memory` | `free -m` | memory, RAM, swap |
+| `failed_units` | `systemctl --failed --no-pager` | failed services or units |
+| `oom_kills` | `journalctl -k --since "7 days ago" --no-pager -o short-iso`, then OOM lines filtered in Python | OOM kills, out of memory |
+| `nginx_5xx` | tail of the nginx access log, 5xx lines and top 5xx paths picked in Python | 5xx, 502, 503, 504 |
+| `journal_unit` | `journalctl -u <unit> --since <window> --no-pager` | logs or errors of an allowlisted unit |
+
+For `journal_unit`, the unit must be in `RAG_JOURNAL_UNITS` and the window must be one of `15m`, `1h`, `6h`, `24h` (default `1h`).
+
+Safety:
+
+- The model never writes a command. Keywords pick a template id, and the helper checks the id and arguments again before running anything. Unknown ids, units outside the allowlist, windows outside the enum, and strings like `nginx; rm -rf /` or `$(id)` are rejected.
+- Commands run as argv lists, never through a shell.
+- Each command has a timeout (`RAG_CMD_TIMEOUT`, 5 s) and an output cap (`RAG_CMD_MAX_BYTES`, 64 KB). `MYSQL_*` is stripped from the environment. Output is redacted like every other source.
+- Only fullchain certs are read, and openssl prints only dates and the subject. Private keys are never read.
+- `cmd` sources are admin only, like `live`. Public asks never run commands.
+- No extra model call is made to choose a command.
 
 ## Corpora
 
@@ -34,6 +59,7 @@ Ask questions about Linux and get answers that cite the man page, kernel doc or 
 | `sys` | sample snapshot of ~55 /proc, /sys and /etc files from a Linux 6.12 box (`samples/sys_snapshot.json`, redacted, reviewable in git), each tagged with its man page and kernel doc | one file, or one sysctl subtree (`vm.*`, `net.ipv4.*`, ...) | 67 chunks, 0.2 MB |
 | `prod` (admin only) | this server's nginx configs, systemd units, nginx error/access log tails, journal warnings, kernel log, syslog tail, plus the same /proc, /sys, /etc snapshot, collected hourly | 60–80 lines | ~590 chunks, 2.3 MB |
 | `live` (admin only) | the same allowlist plus nginx log tails and summaries, read-only MySQL status, server health, journal (last hour) and an auth.log count-only summary, read at ask time, redacted, BM25-ranked in memory (cached ~30s). Hourly `prod` is the fallback if the live helper is down. Paths and caps are in `sample.env` / `/etc/linux-rag/live.env` | 60–80 lines | in memory |
+| `cmd` (admin only) | output of a fixed read-only command run on this server at ask time, picked by keywords in the question, redacted. The source label shows the exact command and when it ran | one command result | in memory |
 | uploads | your text files, max 3 × 1 MB, per session | 50 lines | in memory |
 
 `kdocs` also includes `Documentation/ABI` (one chunk per sysfs/procfs attribute). When a snapshot chunk matches, retrieval adds the matching section of its man page and kernel doc (the `Docs:` line on each snapshot) to the context.
