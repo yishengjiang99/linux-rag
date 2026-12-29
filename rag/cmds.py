@@ -10,12 +10,16 @@ import glob
 import json
 import os
 import re
+import selectors
+import signal
 import shlex
 import socket
 import struct
+import stat
 import subprocess
 import time
-from collections import Counter
+from collections import Counter, deque
+from datetime import datetime, timedelta, timezone
 
 from rag import live
 from rag.redact import path_allowed, redact
@@ -30,7 +34,11 @@ WINDOWS = {"15m": "15 minutes ago", "1h": "1 hour ago", "6h": "6 hours ago", "24
 OOM_SINCE = "7 days ago"
 OOM_RE = re.compile(r"out of memory|oom-kill|oom_reaper|killed process", re.I)
 UNIT_RE = re.compile(r"[A-Za-z0-9_.@-]{1,64}")
-NGINX_5XX_LINES = 25
+ACCESS_TOP = 20
+ACCESS_LATEST = 20
+ACCESS_SCAN_BYTES = 32_000_000
+TLS_TOTAL_TIMEOUT = 15
+WINDOW_SECONDS = {"15m": 900, "1h": 3600, "6h": 21600, "24h": 86400}
 
 # template id -> argument names it accepts
 TEMPLATES = {
@@ -39,7 +47,8 @@ TEMPLATES = {
     "memory": (),
     "failed_units": (),
     "oom_kills": (),
-    "nginx_5xx": (),
+    "nginx_access": ("status", "window"),
+    "nginx_5xx": ("status", "window"),  # alias, defaults to 5xx
     "journal_unit": ("unit", "window"),
 }
 
@@ -83,6 +92,17 @@ def validate(template, args, units=None):
         raise Rejected("unexpected argument")
     if not names:
         return {}
+    if template in ("nginx_access", "nginx_5xx"):
+        status = args.get("status", "5xx" if template == "nginx_5xx" else "4xx")
+        window = args.get("window", "1h")
+        if not isinstance(status, str) or not (
+                status in ("4xx", "5xx", "all") or re.fullmatch(r"[45][0-9]{2}", status)):
+            raise Rejected("status not allowed")
+        if template == "nginx_5xx" and not status.startswith("5"):
+            raise Rejected("status not allowed")
+        if not isinstance(window, str) or window not in WINDOWS:
+            raise Rejected("window not allowed")
+        return {"status": status, "window": window}
     units = allowed_units() if units is None else units
     unit, window = args.get("unit"), args.get("window", "1h")
     if not isinstance(unit, str) or not UNIT_RE.fullmatch(unit) or unit not in units:
@@ -99,9 +119,36 @@ def _window(q):
         return "15m"
     if re.search(r"\b(6|six)\s*(h|hr|hrs|hours?)\b", q):
         return "6h"
-    if re.search(r"\b(24|twenty[- ]four)\s*(h|hr|hrs|hours?)\b|\b(today|yesterday|last day|past day|this day)\b", q):
+    if re.search(r"\b(24|twenty[- ]four)[\s-]*(h|hr|hrs|hours?)\b"
+                 r"|\b(today|yesterday|daily)\b"
+                 r"|\b(last|past|previous|this|one|1)\s+day\b|\b1d\b", q):
         return "24h"
     return "1h"
+
+
+def _access_picks(q):
+    w = _window(q)
+    codes = list(dict.fromkeys(re.findall(r"\b[45](?:[0-9]{2}|xx)(?=s?\b)", q)))
+    web = bool(re.search(r"\b(nginx|httpd|apache2?|access[ _-]?logs?|access\.log)\b", q))
+    statuses = []
+    for c in ("4", "5"):
+        group = [x for x in codes if x.startswith(c)]
+        if len(group) == 1:
+            statuses.append(group[0])
+        elif group:
+            statuses.append(c + "xx")
+    if re.search(r"\b(client[- ](side[- ])?errors?|not found)\b", q) \
+            and not any(c.startswith("4") for c in statuses):
+        statuses.append("4xx")
+    if re.search(r"\b(server[- ](side[- ])?errors?|bad gateway|service unavailable|gateway time[- ]?out)\b", q) \
+            and not any(c.startswith("5") for c in statuses):
+        statuses.append("5xx")
+    if not statuses and (
+            (web and re.search(r"\b(uris?|paths?|urls?|endpoints?|status codes?)\b", q))
+            or re.search(r"\baccess[ _-]?logs?\b|\baccess\.log\b", q)):
+        # "top URIs" and general access-log questions count every status
+        statuses.append("all")
+    return [("nginx_access", {"status": c, "window": w}) for c in statuses]
 
 
 def _units_in(q, units):
@@ -137,11 +184,15 @@ def match(question, units=None):
         add("failed_units")
     if re.search(r"\boom\b|out[- ]of[- ]memory|oom[- ]kill", q):
         add("oom_kills")
-    if re.search(r"\b5\d\d\b|\b5xx\b", q) and re.search(r"nginx|5xx|path|error|return|server|request|502|503|504|500", q):
-        add("nginx_5xx")
-    if re.search(r"\b(logs?|journal|journalctl|errors?|warnings?)\b", q):
+    access = _access_picks(q)
+    picks.extend(access)
+    # questions about requests go to the access log; the unit journal only has service messages
+    about_access = bool(access) or bool(re.search(
+        r"\b(access[ _-]?logs?|access\.log|uris?|urls?|status codes?)\b", q))
+    if not about_access and re.search(r"\b(logs?|journal|journalctl|errors?|warnings?)\b", q):
         w = _window(q)
-        for u in _units_in(q, units):
+        jq = re.sub(r"\b(httpd|apache2?)\b", "nginx", q)
+        for u in _units_in(jq, units):
             add("journal_unit", {"unit": u, "window": w})
     return picks[:MAX_RUNS]
 
@@ -163,26 +214,257 @@ def redact_lines(text, access_log=False):
 
 
 def run_argv(argv, timeout, max_bytes, tail=False):
-    """Run an argv list, never a shell. Returns (text, note)."""
+    """Run an argv list, never a shell. Keep at most max_bytes while reading.
+    Returns (text, note)."""
     if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
         raise Rejected("argv must be a list of strings")
     try:
-        r = subprocess.run(argv, shell=False, capture_output=True, timeout=timeout,
-                           env=live.subprocess_env(), stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        return "", "timed out"
+        p = subprocess.Popen(argv, shell=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             env=live.subprocess_env(), stdin=subprocess.DEVNULL,
+                             start_new_session=True)
     except OSError as e:
         return "", f"could not run: {type(e).__name__}"
-    out = r.stdout or b""
-    if not out.strip() and r.stderr:
-        out = r.stderr
-    note = ""
-    if len(out) > max_bytes:
-        out = out[-max_bytes:] if tail else out[:max_bytes]
-        note = "output truncated"
-    if r.returncode != 0 and not note:
-        note = f"exit status {r.returncode}"
-    return out.decode("utf-8", "replace"), note
+
+    def kill():
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    out, err = bytearray(), bytearray()
+    truncated = False
+    deadline = time.monotonic() + timeout
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(p.stdout, selectors.EVENT_READ, "out")
+            sel.register(p.stderr, selectors.EVENT_READ, "err")
+            stop = False
+            while sel.get_map() and not stop:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                for key, _ in sel.select(remaining):
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        sel.unregister(key.fileobj)
+                        continue
+                    buf = out if key.data == "out" else err
+                    buf += chunk
+                    if len(buf) > max_bytes:
+                        if key.data == "out":
+                            truncated = True
+                            if tail:
+                                del buf[:len(buf) - max_bytes]
+                            else:
+                                del buf[max_bytes:]
+                                stop = True
+                        else:
+                            # stderr is only a fallback when stdout is empty
+                            del buf[max_bytes:]
+                            if not out and not tail:
+                                truncated = True
+                                stop = True
+        if stop:
+            kill()
+            p.wait()
+        else:
+            remaining = max(0, deadline - time.monotonic())
+            p.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        kill()
+        p.wait()
+        return "", "timed out"
+    except OSError as e:
+        kill()
+        p.wait()
+        return "", f"could not run: {type(e).__name__}"
+    finally:
+        p.stdout.close()
+        p.stderr.close()
+    data = bytes(out)
+    if not data.strip() and err:
+        data = bytes(err)
+    note = "output truncated" if truncated else ""
+    if p.returncode != 0 and not note:
+        note = f"exit status {p.returncode}"
+    return data.decode("utf-8", "replace"), note
+
+
+_ACCESS_ENTRY = re.compile(
+    r'^(\S+) \S+ \S+ \[([^\]\s]+ [^\]\s]+)\] "([^"]*)" (\d{3})(?:\s|$)')
+_TS = re.compile(r"(\d{2})/([A-Za-z]{3})/(\d{4}):(\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})")
+_MONTHS = {m: i for i, m in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
+
+
+def _parse_time(value, cache):
+    if value in cache:
+        return cache[value]
+    ts = None
+    m = _TS.fullmatch(value)
+    if m:
+        try:
+            d, mon, y, hh, mm, ss = m.group(1, 2, 3, 4, 5, 6)
+            offset = timedelta(hours=int(m.group(8)), minutes=int(m.group(9)))
+            if m.group(7) == "-":
+                offset = -offset
+            ts = datetime(int(y), _MONTHS[mon.lower()], int(d), int(hh), int(mm), int(ss),
+                          tzinfo=timezone(offset)).timestamp()
+        except (ValueError, KeyError):
+            ts = None
+    if len(cache) >= 10000:
+        cache.clear()
+    cache[value] = ts
+    return ts
+
+
+def _open_log(path):
+    """Open a regular log file, applying the same denylist as live reads."""
+    if not path or path.endswith(".gz"):
+        return None
+    if live.forbidden_env_file(path) or not path_allowed(path):
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        try:
+            real = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            real = path
+        if live.forbidden_env_file(real) or (real != path and not path_allowed(real)) \
+                or not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+        return os.fdopen(fd, "rb")
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _exists_log(path):
+    f = _open_log(path)
+    if f is None:
+        return False
+    f.close()
+    return True
+
+
+def _read_log(path, max_scan, deadline, notes):
+    """Yield lines from at most the last max_scan bytes of a log file."""
+    f = _open_log(path)
+    if f is None:
+        return
+    with f:
+        size = os.fstat(f.fileno()).st_size
+        if size > max_scan:
+            f.seek(size - max_scan)
+            skipped = f.readline(65536)
+            notes.append(f"{path}: only the last {max_scan} bytes were read; counts may be incomplete")
+            remaining = max_scan - len(skipped)
+        else:
+            remaining = size
+        n = 0
+        while remaining > 0:
+            if n % 1000 == 0 and time.monotonic() > deadline:
+                notes.append(f"{path}: parsing stopped at the time limit; counts may be incomplete")
+                return
+            n += 1
+            raw = f.readline(min(65536, remaining))
+            if not raw:
+                break
+            remaining -= len(raw)
+            yield raw.decode("utf-8", "replace").rstrip("\r\n")
+
+
+def _starts_before(path, cutoff):
+    """True if the file's first timestamped entry is at or before cutoff."""
+    f = _open_log(path)
+    if f is None:
+        return False
+    with f:
+        for _ in range(100):
+            raw = f.readline(65536)
+            if not raw:
+                break
+            m = _ACCESS_ENTRY.match(raw.decode("utf-8", "replace"))
+            if m:
+                ts = _parse_time(m.group(2), {})
+                if ts is not None:
+                    return ts <= cutoff
+    return False
+
+
+def access_report(path, status, window, now, timeout, cap):
+    """Summarize access-log entries matching status inside the window.
+    Returns (display text, redacted output)."""
+    cutoff = now - WINDOW_SECONDS[window]
+    deadline = time.monotonic() + timeout
+    files = [path] if path else []
+    if path and not _starts_before(path, cutoff) and _exists_log(path + ".1"):
+        files.insert(0, path + ".1")
+    shown = (f"read {', '.join(files)}; summarize {status} responses "
+             f"since {WINDOWS[window]} (Python)")
+    readable = [p for p in files if _exists_log(p)]
+    if not readable:
+        return shown, f"could not read {path}"
+
+    notes = []
+    counts, paths = Counter(), Counter()
+    latest = deque(maxlen=ACCESS_LATEST)
+    cache = {}
+    total = matched = 0
+    for p in readable:
+        for line in _read_log(p, ACCESS_SCAN_BYTES, deadline, notes):
+            m = _ACCESS_ENTRY.match(line)
+            if not m:
+                continue
+            ts = _parse_time(m.group(2), cache)
+            if ts is None or ts < cutoff or ts > now:
+                continue
+            total += 1
+            code = m.group(4)
+            if status != "all":
+                if status.endswith("xx"):
+                    if code[0] != status[0]:
+                        continue
+                elif code != status:
+                    continue
+            parts = m.group(3).split()
+            if len(parts) >= 2 and re.fullmatch(r"[A-Z]+", parts[0]):
+                method, target = parts[0], parts[1]
+            else:
+                method, target = "", parts[0] if parts else "-"
+            target = target.split("?", 1)[0].split("#", 1)[0][:300]
+            matched += 1
+            counts[code] += 1
+            paths[target] += 1
+            latest.append(f"[{m.group(2)}] {m.group(1)[:64]} "
+                          + (f"{method} " if method else "") + f"{target} {code}")
+
+    top = sorted(paths.items(), key=lambda kv: (-kv[1], kv[0]))[:ACCESS_TOP]
+    body = [f"nginx access log, since {WINDOWS[window]}: {matched} {status} responses out of {total} requests"]
+    if counts:
+        body.append("status breakdown: " + ", ".join(f"{c}={n}" for c, n in sorted(counts.items())))
+    if top:
+        body.append(f"top {len(top)} paths:")
+        body += [f"  {n} {p}" for p, n in top]
+    body.append(f"latest {len(latest)} matching entries (newest first):")
+    body += list(reversed(latest))
+    body += notes
+
+    text = redact_lines("\n".join(body))
+    if len(text.encode()) > cap:
+        suffix = "\n(output truncated)"
+        room = max(0, cap - len(suffix))
+        data = text.encode()[:room]
+        cut = data.rfind(b"\n")
+        text = (data[:cut] if cut > 0 else b"").decode("utf-8", "replace")
+        text = (text + suffix) if cap >= len(suffix) else ""
+        if not text:
+            text = suffix.strip()[:cap]
+    return shown, text
 
 
 def path_is_cert_ok(real):
@@ -220,8 +502,8 @@ def execute(template, args, cfg=None, ccfg=None, clock=time.time):
     ran_at = clock()
     cmds, parts, notes = [], [], []
 
-    def run(argv, tail=False, header=None):
-        text, note = run_argv(argv, timeout, cap, tail=tail)
+    def run(argv, tail=False, header=None, limit=None):
+        text, note = run_argv(argv, timeout if limit is None else limit, cap, tail=tail)
         cmds.append(display(argv))
         if note:
             notes.append(f"{display(argv)}: {note}")
@@ -231,8 +513,15 @@ def execute(template, args, cfg=None, ccfg=None, clock=time.time):
     access = False
     if template == "tls_expiry":
         paths = cert_paths(ccfg["cert_glob"])
-        for p in paths:
-            text = run(["openssl", "x509", "-noout", "-enddate", "-subject", "-in", p])
+        deadline = time.monotonic() + TLS_TOTAL_TIMEOUT
+        for i, p in enumerate(paths):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                notes.append(f"certificate check stopped after {TLS_TOTAL_TIMEOUT} s; "
+                             f"{len(paths) - i} certificates skipped")
+                break
+            run(["openssl", "x509", "-noout", "-enddate", "-subject", "-in", p],
+                limit=min(timeout, remaining))
         if not paths:
             cmds.append("openssl x509 -noout -enddate -subject -in " + ccfg["cert_glob"])
             parts.append("no certificates found at " + ccfg["cert_glob"])
@@ -249,34 +538,21 @@ def execute(template, args, cfg=None, ccfg=None, clock=time.time):
         hits = [l for l in text.splitlines() if OOM_RE.search(l)]
         parts[-1] = (f"$ {display(argv)}\n(filtered in Python for OOM lines, since {OOM_SINCE})\n"
                      + ("\n".join(hits[-60:]) if hits else "no OOM kill lines found"))
-    elif template == "nginx_5xx":
-        path = cfg["nginx_access"]
-        cmds.append(f"read tail of {path}; pick 5xx lines and count paths (Python)")
-        raw = live.read_allowed(path, cfg["max_file_bytes"], tail=True) if path else None
-        if raw is None:
-            parts.append(f"could not read {path}")
-        else:
-            raw = live.last_lines(raw, cfg["tail_lines"])
-            req = re.compile(r'"([A-Z]+) (\S+)[^"]*"\s+(5\d\d)\b')
-            lines, paths = [], Counter()
-            for line in raw.splitlines():
-                m = req.search(line)
-                if m:
-                    lines.append(line)
-                    paths[f"{m.group(3)} {m.group(1)} {m.group(2).split('?', 1)[0]}"] += 1
-            body = [f"nginx access log tail: {len(lines)} responses with 5xx status"]
-            if paths:
-                body.append("top 5xx paths:")
-                body += [f"  {n} {p}" for p, n in paths.most_common(10)]
-            body.append(f"latest {min(len(lines), NGINX_5XX_LINES)} 5xx entries:")
-            body += lines[-NGINX_5XX_LINES:]
-            parts.append("\n".join(body))
-            access = True
+    elif template in ("nginx_access", "nginx_5xx"):
+        shown, text = access_report(cfg["nginx_access"], args["status"], args["window"],
+                                    ran_at, timeout, cap)
+        cmds.append(shown)
+        parts.append(text)
     elif template == "journal_unit":
-        run(["journalctl", "-u", args["unit"], "--since", WINDOWS[args["window"]], "--no-pager"], tail=True)
+        run(["journalctl", "-u", args["unit"], "--since", WINDOWS[args["window"]], "--no-pager",
+                "-n", "500"], tail=True)
     else:
         raise Rejected("unknown template")
 
+    if template in ("nginx_access", "nginx_5xx"):
+        # already redacted; truncation keeps the summary at the top
+        return {"template": template, "args": args, "cmd": redact(" ; ".join(cmds)),
+                "ran_at": ran_at, "output": parts[0]}
     output = "\n\n".join(parts)
     if len(output.encode()) > cap:
         output = output.encode()[-cap:].decode("utf-8", "replace")

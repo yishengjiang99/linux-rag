@@ -35,8 +35,10 @@ Some questions are answered best by running a check, not by reading a file. For 
 | `memory` | `free -m` | memory, RAM, swap |
 | `failed_units` | `systemctl --failed --no-pager` | failed services or units |
 | `oom_kills` | `journalctl -k --since "7 days ago" --no-pager -o short-iso`, then OOM lines filtered in Python | OOM kills, out of memory |
-| `nginx_5xx` | tail of the nginx access log, 5xx lines and top 5xx paths picked in Python | 5xx, 502, 503, 504 |
-| `journal_unit` | `journalctl -u <unit> --since <window> --no-pager` | logs or errors of an allowlisted unit |
+| `nginx_access` | nginx access log, plus `access.log.1` if needed, filtered by time in Python: top 20 paths, status breakdown, latest 20 entries | 4xx, 5xx, 404, 403, 502, client errors, not found, top URIs or paths, access logs. httpd and Apache map to nginx |
+| `journal_unit` | `journalctl -u <unit> --since <window> --no-pager -n 500` | logs or errors of an allowlisted unit |
+
+For `nginx_access`, `status` is `4xx`, `5xx`, one code from 400 to 599, or `all` (used for top URIs across all statuses). `window` is `15m`, `1h`, `6h` or `24h`; "last day" and "today" map to `24h`, and the default is `1h`. Query strings are removed from paths and entries are redacted. `nginx_5xx` remains an alias that defaults to 5xx. Questions about access logs, URIs or status codes do not also read the service journal.
 
 For `journal_unit`, the unit must be in `RAG_JOURNAL_UNITS` and the window must be one of `15m`, `1h`, `6h`, `24h` (default `1h`).
 
@@ -44,7 +46,7 @@ Safety:
 
 - The model never writes a command. Keywords pick a template id, and the helper checks the id and arguments again before running anything. Unknown ids, units outside the allowlist, windows outside the enum, and strings like `nginx; rm -rf /` or `$(id)` are rejected.
 - Commands run as argv lists, never through a shell.
-- Each command has a timeout (`RAG_CMD_TIMEOUT`, 5 s) and an output cap (`RAG_CMD_MAX_BYTES`, 64 KB). `MYSQL_*` is stripped from the environment. Output is redacted like every other source.
+- Each command has a timeout (`RAG_CMD_TIMEOUT`, 5 s) and an output cap (`RAG_CMD_MAX_BYTES`, 64 KB), enforced while reading its output. Checking all certificates stops after 15 s. `MYSQL_*` is stripped from the environment. Output is redacted like every other source.
 - Only fullchain certs are read, and openssl prints only dates and the subject. Private keys are never read.
 - `cmd` sources are admin only, like `live`. Public asks never run commands.
 - No extra model call is made to choose a command.
