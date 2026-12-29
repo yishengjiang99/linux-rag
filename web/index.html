@@ -367,11 +367,11 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
       </button>
       <label for="q" class="sr-only">Your question</label>
       <textarea id="q" rows="3" maxlength="2000" placeholder="Ask about Linux…"></textarea>
-      <button id="send" class="send" type="submit" aria-label="Send" title="Send (Enter)">
+      <button id="send" class="send" type="submit" aria-label="Send" title="Send (⌘↵)">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
       </button>
     </form>
-    <p class="foot muted">Enter to send, Shift+Enter for a new line. Uploads are private to your session. <a href="https://github.com/yishengjiang99/linux-rag">Code</a></p>
+    <p class="foot muted"><span id="sendhint">Enter for a new line, ⌘↵ to send.</span> Uploads are private to your session. <a href="https://github.com/yishengjiang99/linux-rag">Code</a></p>
   </footer>
 </div>
 <script src="app.js"></script>
