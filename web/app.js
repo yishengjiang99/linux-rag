@@ -498,8 +498,18 @@ $("composer").addEventListener("submit", (e) => { e.preventDefault(); ask(); });
 $("q").addEventListener("input", grow);
 $("q").addEventListener("paste", () => setTimeout(grow, 0));
 window.addEventListener("resize", grow);
+const platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent;
+const sendShortcut = /Mac|iPhone|iPad|iPod/i.test(platform) ? "⌘↵" : "Ctrl+Enter";
+$("sendhint").textContent = "Enter for a new line, " + sendShortcut + " to send.";
+$("send").title = "Send (" + sendShortcut + ")";
+
 $("q").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(); }
+  if (e.key !== "Enter") return;
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.metaKey || e.ctrlKey) {
+    e.preventDefault();
+    ask();
+  }
 });
 for (const b of document.querySelectorAll(".cards button")) {
   b.onclick = () => {
