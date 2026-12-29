@@ -9,7 +9,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from rag import grok, live
+from rag import cmds, grok, live
 from rag.chunk import text_chunks
 from rag.ratelimit import DailyCap, Limiter
 from rag.search import Index, upload_db
@@ -28,6 +28,9 @@ MAX_SESSIONS = 5000
 
 SYSTEM = """You are Linux RAG, answering questions about Linux (syscalls, kernel internals, man pages,
 and, for admins, one production server's nginx/systemd configs and logs).
+Sources labeled "cmd" are the redacted output of a fixed read-only command just run on this
+production server; the command and run time are in the source label. Prefer them for questions
+about the server's current state, and do not tell the admin to run that command themselves.
 Sources labeled "live" were just read from this production server and redacted; the read time
 is in the source label. The hourly prod index is a slightly older copy of the same files.
 Sources labeled "sample snapshot" are real /proc, /sys and /etc files from an example Linux box
@@ -72,6 +75,9 @@ def source_label(h):
         return f"{p}:{loc}", f"https://github.com/torvalds/linux/blob/{rev}/{p}#L{a}-L{b}"
     if c == "sys":
         return f"{p}:{loc} (sample snapshot)", ""
+    if c == "cmd":
+        when = live.format_read_at(h["ran_at"]) if h.get("ran_at") else "just now"
+        return f"{p} (cmd, ran {when})", ""
     if c == "live":
         when = live.format_read_at(h["read_at"]) if h.get("read_at") else "just now"
         return f"{p}:{loc} (live, read {when})", ""
@@ -251,14 +257,18 @@ class Handler(BaseHTTPRequestHandler):
         why = ask_cap.take(ip)
         if why:
             return self.err(429, why)
-        live_hits = []
+        live_hits, cmd_hits = [], []
         if s["admin"]:
+            try:
+                cmd_hits = cmds.sources_for(q)
+            except Exception as e:
+                print(f"cmd error: {type(e).__name__}", flush=True)
             try:
                 live_hits = live.search(q)
             except Exception as e:
                 print(f"live collect error: {type(e).__name__}", flush=True)
         with index_lock:
-            hits = index.search(q, admin=s["admin"], uploads=s["db"], live=live_hits)
+            hits = index.search(q, admin=s["admin"], uploads=s["db"], live=live_hits, cmds=cmd_hits)
         messages, sources = build_prompt(q, hits)
         if not grok_slots.acquire(timeout=20):
             return self.err(503, "busy, try again")

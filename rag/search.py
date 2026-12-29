@@ -94,7 +94,7 @@ class Index:
             if old:
                 old.close()
 
-    def search(self, query, admin=False, uploads=None, live=None):
+    def search(self, query, admin=False, uploads=None, live=None, cmds=None):
         self.reload()
         # order matters: the prompt is filled in this order until the context budget runs out,
         # so the visitor's own uploads, live server reads, then hourly prod, then public docs
@@ -102,6 +102,11 @@ class Index:
         if uploads is not None:
             for h in search_db(uploads, query, 3):
                 h["corpus"] = "upload"
+                hits.append(h)
+        if admin and cmds:
+            for h in cmds:
+                h = dict(h)
+                h["corpus"] = "cmd"
                 hits.append(h)
         if admin and live:
             for h in live:
