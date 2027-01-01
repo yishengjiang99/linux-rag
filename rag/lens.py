@@ -115,9 +115,88 @@ def pipe_lab():
             os.close(w)
 
 
+TEMP_ROOT = None
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def sweep_dead_temp_roots():
+    """Remove lens temp dirs left by processes that are no longer running."""
+    base = tempfile.gettempdir()
+    prefix = "kernel-lens-"
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        pid_text = name[len(prefix):].split("-", 1)[0]
+        if not pid_text.isdigit():
+            continue
+        pid = int(pid_text)
+        if pid == os.getpid() or _pid_alive(pid):
+            continue
+        path = os.path.join(base, name)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not os.path.isdir(path) or os.path.islink(path) or st.st_uid != os.getuid():
+            continue
+        saved = TEMP_ROOT
+        try:
+            globals()["TEMP_ROOT"] = path
+            remove_private_temp_root()
+        finally:
+            globals()["TEMP_ROOT"] = saved
+
+
+def private_temp_root():
+    """A 0700 directory owned by this process. Only this process's files go here."""
+    global TEMP_ROOT
+    if TEMP_ROOT is None:
+        sweep_dead_temp_roots()
+        TEMP_ROOT = tempfile.mkdtemp(prefix=f"kernel-lens-{os.getpid()}-")
+        os.chmod(TEMP_ROOT, 0o700)
+    return TEMP_ROOT
+
+
+def remove_private_temp_root():
+    """Remove only the directory this process created, and only files inside it."""
+    global TEMP_ROOT
+    root = TEMP_ROOT
+    if not root:
+        return
+    TEMP_ROOT = None
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+            for name in filenames:
+                try:
+                    os.unlink(os.path.join(dirpath, name))
+                except OSError:
+                    pass
+            for name in dirnames:
+                try:
+                    os.rmdir(os.path.join(dirpath, name))
+                except OSError:
+                    pass
+        os.rmdir(root)
+    except OSError:
+        pass
+
+
 def file_lab():
     while True:
-        with tempfile.TemporaryDirectory(prefix="kernel-lens-") as folder:
+        with tempfile.TemporaryDirectory(prefix="run-", dir=private_temp_root()) as folder:
             path = os.path.join(folder, "demo")
             with open(path, "xb") as out:
                 out.write(b"LINUX KERNEL")
@@ -344,6 +423,10 @@ def samples():
     finally:
         for gen in experiments.values():
             gen.close()
+        remove_private_temp_root()
+
+
+HEARTBEAT = b": keep-alive\n\n"
 
 
 class Feed:
@@ -405,10 +488,13 @@ class Feed:
             gen.close()
 
     def wait(self, previous):
+        """Return the next frame, a heartbeat comment, or None when the feed stopped."""
         with self.condition:
             if not self.condition.wait_for(
                 lambda: self.latest is not previous or not self.running, timeout=4
             ):
+                return HEARTBEAT if self.running else None
+            if not self.running:
                 return None
             return self.latest
 

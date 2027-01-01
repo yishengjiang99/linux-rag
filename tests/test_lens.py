@@ -1,5 +1,6 @@
 """Unprivileged experiment, replay, and shared sampler tests. No indexes required."""
 import json
+import os
 import sys
 import threading
 import unittest
@@ -125,3 +126,25 @@ class LabTest(unittest.TestCase):
         self.assertEqual(starts, [1, 1])
         feed.leave()
         self.assertTrue(closed.wait(2))
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "native Linux experiments")
+class TempAndHeartbeatTest(unittest.TestCase):
+    def test_private_temp_dir_is_removed_when_samples_close(self):
+        with closing(lens.samples()) as stream:
+            next(stream)
+            root = lens.TEMP_ROOT
+            self.assertIsNotNone(root)
+            self.assertTrue(os.path.isdir(root))
+            self.assertEqual(os.stat(root).st_mode & 0o777, 0o700)
+            self.assertIn(f"kernel-lens-{os.getpid()}-", os.path.basename(root))
+        self.assertFalse(os.path.exists(root))
+        self.assertIsNone(lens.TEMP_ROOT)
+
+    def test_heartbeat_when_no_new_frame(self):
+        feed = lens.Feed(capacity=1, interval=30, factory=lambda: (x for x in [{"id": 1}]))
+        self.assertTrue(feed.join())
+        first = feed.wait(None)
+        self.assertTrue(first.startswith(b"data: "))
+        self.assertEqual(feed.wait(first), lens.HEARTBEAT)
+        feed.leave()

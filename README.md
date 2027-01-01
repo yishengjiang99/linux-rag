@@ -22,10 +22,10 @@ Pause and scrub the last 96 samples or switch to the 25-sample replay. The exper
 
 ### How the lab runs
 
-- On Linux, `GET /rag/api/lens` streams server-sent events from a single unprivileged sampler, roughly one frame every 650 ms. The same route works without the `/rag` prefix. Up to 24 readers share the sampler per server process. A slow reader skips stale frames. The sampler releases the temporary file, sockets, pipe and mapping after its last reader disconnects.
+- On Linux, `GET /rag/api/lens` streams server-sent events from a single unprivileged sampler, roughly one frame every 650 ms. The same route works without the `/rag` prefix. Up to 24 readers share the sampler per server process, and one address may hold at most 4 streams. A slow reader skips stale frames. The sampler releases the temporary file, sockets, pipe and mapping after its last reader disconnects.
 - The public stream is limited to the lab’s own operations. It takes no paths, commands, process IDs or workload parameters. It uses a private temporary directory and loopback sockets, and exposes relative CPU labels. It does not use the root helper, production indexes, host counters, admin session or model API.
-- The browser falls back to [a recorded run](samples/lens.json) if live mode is disabled, unsupported, busy or stalled. The header distinguishes live and recorded data. Preserve streaming at the reverse proxy. The response sends `X-Accel-Buffering: no`.
-- Set `RAG_LENS_LIVE=0` on the web server to serve only the replay. To refresh the recording, run `python3 -m rag.lens > /tmp/lens.json` on Linux with two available CPUs, inspect the result and copy it to `samples/lens.json` before running tests.
+- The browser falls back to [a recorded run](samples/lens.json) if live mode is disabled, unsupported, busy or stalled. The header distinguishes live and recorded data. Preserve streaming at the reverse proxy. The response sends `X-Accel-Buffering: no` and `Cache-Control: no-cache`, plus a keep-alive comment when no frame is ready. Each stream ends after 10 minutes, and the browser reconnects.
+- Live mode is on by default. `RAG_LENS_LIVE=0` is an emergency off switch that serves only the replay. To refresh the recording, run `python3 -m rag.lens > samples/lens.new.json` on Linux with two available CPUs, inspect the result and copy it to `samples/lens.json` before running tests.
 
 ## Example questions
 
@@ -211,7 +211,7 @@ The server reads environment variables directly. It does not load [sample.env](s
 | `RAG_HOST`, `RAG_PORT` | Loopback address, `8795` | Web server address and port. |
 | `RAG_DATA` | `./data` | Directory containing the indexes. |
 | `RAG_LIVE_SOCKET` | None | Unix socket of the live helper. |
-| `RAG_LENS_LIVE` | `1` on Linux | Set to `0` for replay only. |
+| `RAG_LENS_LIVE` | Live on Linux | Emergency off switch. Set to `0` to serve only the replay. |
 | `RAG_MODEL`, `RAG_MAX_TOKENS` | See limits above | Model and answer length. |
 | `RAG_PER_IP_DAILY`, `RAG_GLOBAL_DAILY`, `RAG_REQ_PER_MIN` | See limits above | Usage limits. |
 

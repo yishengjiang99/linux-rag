@@ -1,7 +1,27 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const fmt = (x) => x.toLocaleString("en-US");
+function esc(v) {
+  return String(v).replace(/[&<>"']/g, (c) => {
+    if (c === "&") return "&amp;";
+    if (c === "<") return "&lt;";
+    if (c === ">") return "&gt;";
+    if (c === '"') return "&quot;";
+    return "&#39;";
+  });
+}
+function num(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+const TCP_STATES = new Set(["UNKNOWN","ESTABLISHED","SYN_SENT","SYN_RECV","FIN_WAIT_1","FIN_WAIT_2","TIME_WAIT","CLOSE","CLOSE_WAIT","LAST_ACK","LISTEN","CLOSING","NEW_SYN_RECV"]);
+function tcpState(v) {
+  return TCP_STATES.has(v) ? v : "UNKNOWN";
+}
+const fmt = (x) => {
+  const n = Number(x);
+  return (Number.isFinite(n) ? n : 0).toLocaleString("en-US");
+};
 const paths = {
   mem: "M5 5h14v14H5z M9 9h6v6H9z M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3",
   sched: "M3 5h8v4H3z M13 5h8v4h-8z M3 14h4v4H3z M10 14h11v4H10z",
@@ -174,7 +194,7 @@ function count(bits) {
 function renderMemory(d) {
   const present = count(d.bits),
     delta = present - count(d.prev),
-    unit = fmt(info.page / 1024) + " KiB";
+    unit = esc(fmt(info.page / 1024)) + " KiB";
   let title, txt;
   if (d.op === "map") {
     title = "mmap(256 pages)";
@@ -196,9 +216,9 @@ function renderMemory(d) {
     txt =
       d.op === "drop"
         ? "The program discarded pages " +
-          d.offset +
+          num(d.offset) +
           "–" +
-          (d.offset + 63) +
+          (num(d.offset) + 63) +
           ". Their virtual addresses are still valid. A later write can bring the pages back."
         : "The program discarded the entire anonymous mapping’s contents. The next pass starts with a fresh mapping.";
   }
@@ -243,7 +263,7 @@ function renderMemory(d) {
       : "<span>Page " +
         selected +
         " · offset " +
-        fmt(selected * info.page) +
+        esc(fmt(selected * info.page)) +
         " B</span><span>" +
         (d.bits[selected] === "1" ? "Resident" : "Not resident") +
         "</span>";
@@ -304,9 +324,9 @@ function renderPipe(d) {
     "</div></div>";
   $("stage").innerHTML =
     '<div><div class="between"><span>Pipe buffer</span><span class="mono">' +
-    fmt(d.left) +
+    esc(fmt(d.left)) +
     " B unread</span></div>" +
-    meter(d.left, 4096, hues.mint, 32) +
+    meter(num(d.left), 4096, hues.mint, 32) +
     '<div class="axis mono"><span>0 B</span><span>4 KiB view</span></div></div><div class="pair">' +
     tile("Level · EPOLLIN", d.lt, hues.mint) +
     tile("Edge · EPOLLET", d.et, hues.sky) +
@@ -316,7 +336,7 @@ function renderPipe(d) {
     ["cell", "Empty space in view"],
   ]);
   explain(title, why, [
-    ["FIONREAD", fmt(d.left) + " B"],
+    ["FIONREAD", esc(fmt(d.left)) + " B"],
     ["Pipe capacity", fmt(d.capacity) + " B"],
     ["Poll timeout", "0 ms"],
   ]);
@@ -362,7 +382,7 @@ function renderFiles(d) {
     '<div class="filename"><span>' +
     (d.linked ? "demo" : "demo · unlinked") +
     "</span><span>" +
-    (d.links === null ? "No open handles" : d.links + " hard link" + (d.links === 1 ? "" : "s")) +
+    (d.links === null ? "No open handles" : esc(d.links) + " hard link" + (d.links === 1 ? "" : "s")) +
     "</span></div>" +
     labels
       .map((k) => {
@@ -472,8 +492,8 @@ function renderTCP(d) {
     " B unread</div></div>";
   $("stage").innerHTML =
     '<div class="pair">' +
-    block("Client", d.a, d.qa, hues.sky) +
-    block("Server", d.b, d.qb, hues.mint) +
+    block("Client", tcpState(d.a), num(d.qa), hues.sky) +
+    block("Server", tcpState(d.b), num(d.qb), hues.mint) +
     '</div><div class="sock mono">TCP · 127.0.0.1</div>';
   legend([
     ["sky", "Client queue"],
@@ -504,9 +524,9 @@ function renderSched(d) {
         label +
         (w.core == null ? "" : " · CPU " + (w.core === 0 ? "A" : "B")) +
         "</span><code>" +
-        w.cpu.toFixed(1) +
+        num(w.cpu).toFixed(1) +
         " ms CPU · " +
-        (w.wait == null ? "wait unavailable" : w.wait.toFixed(1) + " ms queued") +
+        (w.wait == null ? "wait unavailable" : num(w.wait).toFixed(1) + " ms queued") +
         '</code></div><div class="lane" role="img" aria-label="' +
         w.marks.length +
         ' work blocks completed">' +
@@ -516,7 +536,7 @@ function renderSched(d) {
               '<i style="background:' +
               color +
               ";left:clamp(0px," +
-              (ms / span) * 100 +
+              (num(ms) / span) * 100 +
               '%,calc(100% - 2px))"></i>',
           )
           .join("") +
@@ -552,7 +572,7 @@ function renderSched(d) {
     ["sky", "Worker B"],
   ]);
   explain(...descr[d.op], [
-    ["Elapsed time", d.ms.toFixed(2) + " ms"],
+    ["Elapsed time", num(d.ms).toFixed(2) + " ms"],
     ["Total worker CPU", d.workers.reduce((a, r) => a + r.cpu, 0).toFixed(2) + " ms"],
     ["Work blocks", d.workers.reduce((a, r) => a + r.marks.length, 0)],
   ]);
@@ -788,7 +808,13 @@ function live() {
     if (request === generation) replay();
   }
   timer = setTimeout(fail, 5500);
-  source.onerror = fail;
+  source.onerror = () => {
+    // A closed stream, including the 10 minute limit, reconnects on its own.
+    // Fall back to the recording only when the browser gives up.
+    if (request !== generation) return;
+    if (source && source.readyState === EventSource.CONNECTING) return;
+    fail();
+  };
   source.onmessage = (event) => {
     if (request !== generation) return;
     clearTimeout(timer);

@@ -354,3 +354,43 @@ nav button[aria-pressed="true"]:after {
   .titleblock h1 { font-size:17px; }
   .pill { padding:5px 8px; }
 }
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --ink: #e6e8ee;
+    --quiet: #9aa2b1;
+    --line: #2a2f3a;
+    --teal: #7ddec8;
+    --graph: #0b1418;
+  }
+  :root:not([data-theme="light"]) body { background: #0f1115; }
+  :root:not([data-theme="light"]) header { background: #171a21; }
+  :root:not([data-theme="light"]) .metrics { background: #171a21; }
+  :root:not([data-theme="light"]) #why { color: #d5dde3; }
+  :root:not([data-theme="light"]) #operation { background: #16352f; color: #b7f0df; }
+  :root:not([data-theme="light"]) .ask { background: #16352f; }
+  :root:not([data-theme="light"]) .control:hover { background: #1f232c; }
+  :root:not([data-theme="light"]) .deck { background: #171a21; }
+  :root:not([data-theme="light"]) .fact { border-top-color: #2a2f3a; }
+  :root:not([data-theme="light"]) nav { border-bottom-color: #2a2f3a; }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ink: #e6e8ee;
+  --quiet: #9aa2b1;
+  --line: #2a2f3a;
+  --teal: #7ddec8;
+  --graph: #0b1418;
+}
+:root[data-theme="dark"] body { background: #0f1115; }
+:root[data-theme="dark"] header { background: #171a21; }
+:root[data-theme="dark"] .metrics { background: #171a21; }
+:root[data-theme="dark"] #why { color: #d5dde3; }
+:root[data-theme="dark"] #operation { background: #16352f; color: #b7f0df; }
+:root[data-theme="dark"] .ask { background: #16352f; }
+:root[data-theme="dark"] .control:hover { background: #1f232c; }
+
+:root[data-theme="dark"] .deck { background: #171a21; }
+:root[data-theme="dark"] .fact { border-top-color: #2a2f3a; }
+:root[data-theme="dark"] nav { border-bottom-color: #2a2f3a; }
