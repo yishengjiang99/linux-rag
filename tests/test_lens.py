@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import tempfile
 import threading
 import unittest
 from contextlib import closing
@@ -118,7 +119,8 @@ class LabTest(unittest.TestCase):
         self.assertFalse(closed.is_set())
         feed.leave()
         self.assertTrue(closed.wait(2))
-        self.assertFalse(feed.running)
+        with feed.condition:
+            self.assertFalse(feed.running)
         self.assertIsNone(feed.latest)
         closed.clear()
         self.assertTrue(feed.join())
@@ -133,13 +135,13 @@ class TempAndHeartbeatTest(unittest.TestCase):
     def test_private_temp_dir_is_removed_when_samples_close(self):
         with closing(lens.samples()) as stream:
             next(stream)
-            root = lens.TEMP_ROOT
-            self.assertIsNotNone(root)
+            self.assertEqual(len(lens._temp_roots), 1)
+            root = next(iter(lens._temp_roots))
             self.assertTrue(os.path.isdir(root))
             self.assertEqual(os.stat(root).st_mode & 0o777, 0o700)
             self.assertIn(f"kernel-lens-{os.getpid()}-", os.path.basename(root))
         self.assertFalse(os.path.exists(root))
-        self.assertIsNone(lens.TEMP_ROOT)
+        self.assertNotIn(root, lens._temp_roots)
 
     def test_heartbeat_when_no_new_frame(self):
         feed = lens.Feed(capacity=1, interval=30, factory=lambda: (x for x in [{"id": 1}]))
@@ -148,3 +150,102 @@ class TempAndHeartbeatTest(unittest.TestCase):
         self.assertTrue(first.startswith(b"data: "))
         self.assertEqual(feed.wait(first), lens.HEARTBEAT)
         feed.leave()
+
+    def test_overlapping_samples_remove_only_their_own_temp_dirs(self):
+        cleaning = threading.Event()
+        release = threading.Event()
+        remove = lens._remove_temp_root
+        with patch.dict(lens.FACTORIES, {"file": lens.file_lab}, clear=True):
+            before = set(lens._temp_roots)
+            with closing(lens.samples()) as old, closing(lens.samples()) as new:
+                next(old)
+                old_root = next(iter(lens._temp_roots - before))
+
+                def pause(root):
+                    if root == old_root:
+                        cleaning.set()
+                        release.wait(5)
+                    remove(root)
+
+                thread = threading.Thread(target=old.close)
+                with patch.object(lens, "_remove_temp_root", pause):
+                    thread.start()
+                    try:
+                        self.assertTrue(cleaning.wait(2))
+                        self.assertNotIn("error", next(new)["file"])
+                        new_root = next(iter(lens._temp_roots - before - {old_root}))
+                    finally:
+                        release.set()
+                        thread.join(2)
+                self.assertFalse(thread.is_alive())
+                self.assertFalse(os.path.exists(old_root))
+                self.assertTrue(os.path.isdir(new_root))
+                self.assertNotIn("error", next(new)["file"])
+            self.assertFalse(os.path.exists(new_root))
+
+    def test_viewer_connecting_during_previous_producer_cleanup(self):
+        cleaning = threading.Event()
+        release = threading.Event()
+        joined = threading.Event()
+        created = []
+        remove = lens._remove_temp_root
+        make = tempfile.mkdtemp
+
+        with tempfile.TemporaryDirectory() as base:
+            def record(*args, **kwargs):
+                path = make(*args, **kwargs)
+                if kwargs.get("prefix", "").startswith("kernel-lens-"):
+                    created.append(path)
+                return path
+
+            def pause_old_cleanup(root):
+                if root == created[0]:
+                    cleaning.set()
+                    if not release.wait(5):
+                        raise RuntimeError("cleanup was not released")
+                remove(root)
+
+            feed = lens.Feed(capacity=2, interval=10)
+
+            def connect():
+                if feed.join():
+                    joined.set()
+
+            viewer = threading.Thread(target=connect)
+            with patch.object(tempfile, "tempdir", base), \
+                    patch.dict(lens.FACTORIES, {"file": lens.file_lab}, clear=True), \
+                    patch.object(tempfile, "mkdtemp", record), \
+                    patch.object(lens, "_remove_temp_root", pause_old_cleanup):
+                try:
+                    self.assertTrue(feed.join())
+                    self.assertTrue(feed.wait(None).startswith(b"data: "))
+                    feed.leave()
+                    self.assertTrue(cleaning.wait(2))
+
+                    viewer.start()
+                    # The old producer still holds the feed lock while cleaning up.
+                    self.assertFalse(joined.wait(0.1))
+                    self.assertTrue(feed.running)
+
+                    release.set()
+                    self.assertTrue(joined.wait(2))
+                    packet = feed.wait(None)
+                    self.assertTrue(packet.startswith(b"data: "))
+                    self.assertNotIn("error", json.loads(packet[6:])["frame"]["file"])
+                    self.assertEqual(len(created), 2)
+                    old_root, new_root = created
+                    self.assertNotEqual(old_root, new_root)
+                    self.assertFalse(os.path.exists(old_root))
+                    self.assertTrue(os.path.isdir(new_root))
+                    self.assertEqual(os.stat(new_root).st_mode & 0o777, 0o700)
+                finally:
+                    release.set()
+                    if viewer.ident is not None:
+                        viewer.join(2)
+                    with feed.condition:
+                        readers = feed.readers
+                    for _ in range(readers):
+                        feed.leave()
+                    with feed.condition:
+                        self.assertTrue(feed.condition.wait_for(lambda: not feed.running, timeout=2))
+            self.assertEqual(os.listdir(base), [])

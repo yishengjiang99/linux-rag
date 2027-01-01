@@ -12,6 +12,7 @@ import mmap
 import os
 import resource
 import select
+import shutil
 import socket
 import tempfile
 import termios
@@ -115,7 +116,8 @@ def pipe_lab():
             os.close(w)
 
 
-TEMP_ROOT = None
+_temp_roots = set()
+_temp_lock = threading.Lock()
 
 
 def _pid_alive(pid):
@@ -152,51 +154,28 @@ def sweep_dead_temp_roots():
             continue
         if not os.path.isdir(path) or os.path.islink(path) or st.st_uid != os.getuid():
             continue
-        saved = TEMP_ROOT
-        try:
-            globals()["TEMP_ROOT"] = path
-            remove_private_temp_root()
-        finally:
-            globals()["TEMP_ROOT"] = saved
+        shutil.rmtree(path, ignore_errors=True)
 
 
-def private_temp_root():
-    """A 0700 directory owned by this process. Only this process's files go here."""
-    global TEMP_ROOT
-    if TEMP_ROOT is None:
-        sweep_dead_temp_roots()
-        TEMP_ROOT = tempfile.mkdtemp(prefix=f"kernel-lens-{os.getpid()}-")
-        os.chmod(TEMP_ROOT, 0o700)
-    return TEMP_ROOT
+def _remove_temp_root(root):
+    """Remove only the directory owned by one producer generation."""
+    with _temp_lock:
+        _temp_roots.discard(root)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def remove_private_temp_root():
-    """Remove only the directory this process created, and only files inside it."""
-    global TEMP_ROOT
-    root = TEMP_ROOT
-    if not root:
-        return
-    TEMP_ROOT = None
-    try:
-        for dirpath, dirnames, filenames in os.walk(root, topdown=False):
-            for name in filenames:
-                try:
-                    os.unlink(os.path.join(dirpath, name))
-                except OSError:
-                    pass
-            for name in dirnames:
-                try:
-                    os.rmdir(os.path.join(dirpath, name))
-                except OSError:
-                    pass
-        os.rmdir(root)
-    except OSError:
-        pass
+    """Remove all temp dirs owned by this process, on server shutdown."""
+    with _temp_lock:
+        roots = list(_temp_roots)
+        _temp_roots.clear()
+        for root in roots:
+            shutil.rmtree(root, ignore_errors=True)
 
 
-def file_lab():
+def _file_cycles(root):
     while True:
-        with tempfile.TemporaryDirectory(prefix="run-", dir=private_temp_root()) as folder:
+        with tempfile.TemporaryDirectory(prefix="run-", dir=root) as folder:
             path = os.path.join(folder, "demo")
             with open(path, "xb") as out:
                 out.write(b"LINUX KERNEL")
@@ -239,6 +218,20 @@ def file_lab():
             finally:
                 for fd in fds.values():
                     os.close(fd)
+
+
+def file_lab():
+    # Each producer generation owns its own private directory.
+    sweep_dead_temp_roots()
+    with _temp_lock:
+        root = tempfile.mkdtemp(prefix=f"kernel-lens-{os.getpid()}-")
+        _temp_roots.add(root)
+    cycles = _file_cycles(root)
+    try:
+        yield from cycles
+    finally:
+        cycles.close()
+        _remove_temp_root(root)
 
 
 TCP_STATES = [
@@ -423,7 +416,6 @@ def samples():
     finally:
         for gen in experiments.values():
             gen.close()
-        remove_private_temp_root()
 
 
 HEARTBEAT = b": keep-alive\n\n"
@@ -464,28 +456,37 @@ class Feed:
             self.readers -= 1
             self.condition.notify_all()
 
+    def _finish(self, gen):
+        # Called with self.condition held. Clean up before another producer can start.
+        try:
+            gen.close()
+        finally:
+            self.running = False
+            self.latest = None
+            self.condition.notify_all()
+
     def _produce(self):
         gen = self.factory()
+        finished = False
         try:
-            for frame in gen:
-                data = json.dumps(
-                    {"page": PAGE, "interval": self.interval, "frame": frame}, separators=(",", ":")
-                )
-                with self.condition:
-                    self.latest = ("data: " + data + "\n\n").encode()
-                    self.condition.notify_all()
-                    if self.condition.wait_for(lambda: self.readers == 0, timeout=self.interval):
-                        # Mark idle before dropping the lock, so a new reader starts a new feed.
-                        self.running = False
-                        self.latest = None
-                        return
-        except Exception:
-            with self.condition:
-                self.running = False
-                self.latest = None
-                self.condition.notify_all()
+            try:
+                for frame in gen:
+                    data = json.dumps(
+                        {"page": PAGE, "interval": self.interval, "frame": frame}, separators=(",", ":")
+                    )
+                    with self.condition:
+                        self.latest = ("data: " + data + "\n\n").encode()
+                        self.condition.notify_all()
+                        if self.condition.wait_for(lambda: self.readers == 0, timeout=self.interval):
+                            finished = True
+                            self._finish(gen)
+                            return
+            except Exception:
+                pass
         finally:
-            gen.close()
+            if not finished:
+                with self.condition:
+                    self._finish(gen)
 
     def wait(self, previous):
         """Return the next frame, a heartbeat comment, or None when the feed stopped."""
