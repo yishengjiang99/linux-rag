@@ -21,6 +21,7 @@ id linux-rag >/dev/null 2>&1 || useradd --system --home /var/lib/linux-rag --she
 install -d -m 755 -o root -g root /opt/linux-rag
 install -d -m 750 -o linux-rag -g linux-rag /var/lib/linux-rag
 install -d -m 700 -o root -g root /etc/linux-rag
+install -d -m 750 -o root -g root /var/log/linux-rag
 touch /etc/linux-rag/secrets
 chmod 600 /etc/linux-rag/secrets
 chown root:root /etc/linux-rag/secrets

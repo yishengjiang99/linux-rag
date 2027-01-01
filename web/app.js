@@ -5,7 +5,7 @@
 const $ = (id) => document.getElementById(id);
 const STORE = "rag_chat_v2"; // v1 stored admin answers; it is removed on load
 const OLD_STORE = "rag_chat_v1";
-const PRIVATE_CORPORA = ["cmd", "live", "prod"];
+const PRIVATE_CORPORA = ["action", "cmd", "live", "prod"];
 const MAX_STORED = 60;
 
 const state = {
@@ -219,7 +219,7 @@ function renderMarkdown(text, sources) {
 
 // ---------- sources ----------
 
-const CORPORA = ["cmd", "live", "prod", "upload", "sys", "kdocs", "man", "src"];
+const CORPORA = ["action", "cmd", "live", "prod", "upload", "sys", "kdocs", "man", "src"];
 
 function renderSources(list, msgId) {
   const d = el("details", "sources");
@@ -232,7 +232,11 @@ function renderSources(list, msgId) {
     const corpus = CORPORA.includes(s.corpus) ? s.corpus : "other";
     li.append(el("span", "tag " + corpus, s.corpus));
     const label = String(s.label || "");
-    if (s.corpus === "cmd") {
+    if (s.corpus === "action") {
+      const m = label.match(/^(.*) \(action, (.*)\)$/);
+      li.append(el("code", "", m ? m[1] : label));
+      if (m) li.append(document.createTextNode(" (action, " + m[2] + ")"));
+    } else if (s.corpus === "cmd") {
       const m = label.match(/^(.*) \(cmd, ran (.*)\)$/);
       li.append(el("code", "", m ? m[1] : label));
       if (m) li.append(document.createTextNode(" (cmd, ran " + m[2] + ")"));
@@ -260,6 +264,76 @@ function showSource(msgNode, n) {
   li.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 
+
+// ---------- action proposals ----------
+
+function renderProposals(list) {
+  const wrap = el("div", "proposals");
+  for (const p of list) {
+    const card = el("div", "action-card" + (p.status === "done" ? " done" : p.status === "dismissed" ? " dismissed" : ""));
+    const head = el("div", "action-head");
+    head.append(el("span", "action-title", p.title || p.action_id));
+    const risk = ["low", "medium", "high"].includes(p.risk) ? p.risk : "medium";
+    head.append(el("span", "risk " + risk, risk + " risk"));
+    card.append(head);
+    if (p.why) card.append(el("p", "action-why", p.why));
+    const argvText = Array.isArray(p.argv) ? p.argv.join(" ") : String(p.action_id || "");
+    card.append(el("pre", "action-argv", "$ " + argvText));
+    const btns = el("div", "action-btns");
+    if (p.status === "done") {
+      btns.append(el("span", "action-status", p.resultText || "Completed."));
+    } else if (p.status === "dismissed") {
+      btns.append(el("span", "action-status", "Dismissed."));
+    } else if (p.status === "running") {
+      const b = el("button", "btn primary", "Running…");
+      b.type = "button"; b.disabled = true;
+      btns.append(b);
+    } else {
+      const runBtn = el("button", "btn primary", "Run");
+      runBtn.type = "button";
+      runBtn.onclick = () => runProposal(p);
+      const disBtn = el("button", "btn ghost", "Dismiss");
+      disBtn.type = "button";
+      disBtn.onclick = () => { p.status = "dismissed"; render(); };
+      btns.append(runBtn, disBtn);
+    }
+    card.append(btns);
+    wrap.append(card);
+  }
+  return wrap;
+}
+
+async function runProposal(p) {
+  if (p.status === "running" || p.status === "done" || !state.admin) return;
+  const epoch = state.epoch;
+  const chat = state.chat || 0;
+  p.status = "running";
+  render();
+  try {
+    const d = await api("action", { nonce: p.nonce });
+    if (epoch !== state.epoch || chat !== (state.chat || 0) || !state.admin) return;
+    p.status = "done";
+    p.resultText = "Exit " + d.exit_code + " (" + d.duration_ms + " ms)";
+    const text = "Action `" + d.action_id + "` finished with exit code **" + d.exit_code + "** (" + d.duration_ms + " ms):\n\n```\n" + String(d.output || "(no output)") + "\n```";
+    const msg = {
+      role: "assistant",
+      text,
+      admin: true,
+      sources: d.source ? [d.source] : [],
+      proposals: Array.isArray(d.proposals) && d.proposals.length ? d.proposals : undefined,
+    };
+    state.messages.push(msg);
+  } catch (e) {
+    if (epoch !== state.epoch || chat !== (state.chat || 0)) return;
+    p.status = "done";
+    p.resultText = "Blocked/failed: " + e.message;
+    state.messages.push({ role: "system", text: "Action failed: " + e.message, admin: true });
+  } finally {
+    render();
+    scrollToEnd();
+  }
+}
+
 // ---------- messages ----------
 
 function messageNode(m, idx) {
@@ -285,6 +359,7 @@ function messageNode(m, idx) {
   } else {
     b.append(renderMarkdown(m.text, m.sources));
     if (m.searchQuery) b.append(el("div", "searchq", "Searching for: " + m.searchQuery));
+    if (m.proposals && m.proposals.length && state.admin) b.append(renderProposals(m.proposals));
     if (m.sources && m.sources.length) b.append(renderSources(m.sources, id));
   }
   row.append(b);
@@ -338,6 +413,12 @@ function focusComposer() {
 async function ask(text) {
   const q = (text !== undefined ? text : $("q").value).trim();
   if (!q || state.busy) return;
+  if (q.toLowerCase() === "/explore") {
+    $("q").value = "";
+    grow();
+    openExplore();
+    return;
+  }
   state.busy = true;
   await initialStatus;
   if (logoutRequest) await logoutRequest;
@@ -370,6 +451,9 @@ async function ask(text) {
       pending.admin = adminAnswer;
       pending.text = String(d.answer || "");
       pending.sources = sources;
+      if (Array.isArray(d.proposals) && d.proposals.length && state.admin) {
+        pending.proposals = d.proposals;
+      }
       if (adminAnswer) userMsg.admin = true;
       if (typeof d.search_query === "string" && d.search_query && d.search_query !== q) {
         pending.searchQuery = d.search_query;
@@ -506,6 +590,11 @@ $("send").title = "Send (" + sendShortcut + ")";
 $("q").addEventListener("keydown", (e) => {
   if (e.key !== "Enter") return;
   if (e.isComposing || e.keyCode === 229) return;
+  if ($("q").value.trim().toLowerCase() === "/explore" && !e.shiftKey) {
+    e.preventDefault();
+    ask("/explore");
+    return;
+  }
   if (e.metaKey || e.ctrlKey) {
     e.preventDefault();
     ask();
@@ -544,7 +633,164 @@ $("file").onchange = () => { const f = $("file").files[0]; $("file").value = "";
 $("adminbtn").onclick = (e) => { e.stopPropagation(); setPop($("adminpop").hidden); };
 $("adminpop").addEventListener("click", (e) => e.stopPropagation());
 document.addEventListener("click", () => setPop(false));
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") setPop(false); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") { setPop(false); setExplore(false); } });
+
+// ---------- explore ----------
+
+let exploreData = null;
+
+function setExplore(open) {
+  const bg = $("explore-backdrop");
+  if (!bg) return;
+  bg.hidden = !open;
+  if (open) {
+    $("explore-search").value = "";
+    $("explore-search").focus();
+  }
+}
+
+async function openExplore() {
+  setPop(false);
+  setExplore(true);
+  $("explore-body").replaceChildren(el("p", "muted", "Loading…"));
+  try {
+    exploreData = await api("explore");
+    renderExplore("");
+  } catch (e) {
+    $("explore-body").replaceChildren(el("p", "muted", "Could not load Explore: " + e.message));
+  }
+}
+
+function fillDraft(text) {
+  $("q").value = text;
+  setExplore(false);
+  grow();
+  focusComposer();
+}
+
+function renderExplore(query) {
+  const body = $("explore-body");
+  body.replaceChildren();
+  if (!exploreData) return;
+  const q = String(query || "").trim().toLowerCase();
+  const match = (...parts) => !q || parts.join(" ").toLowerCase().includes(q);
+
+  const addGroup = (title, items) => {
+    if (!items.length) return;
+    const sec = el("section", "explore-group");
+    sec.append(el("h3", "", title));
+    const list = el("div", "explore-list");
+    for (const node of items) list.append(node);
+    sec.append(list);
+    body.append(sec);
+  };
+
+  // Public corpora
+  const pubItems = [];
+  for (const c of exploreData.public_corpora || []) {
+    const exs = (c.examples || []).filter((e) => match(c.id, c.title, c.description, e));
+    if (!match(c.id, c.title, c.description) && !exs.length) continue;
+    const item = el("div", "explore-item");
+    const head = el("div", "explore-item-head");
+    head.append(el("span", "explore-item-title", c.title));
+    head.append(el("span", "tag " + (CORPORA.includes(c.id) ? c.id : "other"), c.id));
+    item.append(head, el("p", "explore-item-desc", c.description));
+    const exWrap = el("div", "explore-examples");
+    for (const ex of (exs.length ? exs : c.examples || [])) {
+      const b = el("button", "explore-ex", ex);
+      b.type = "button";
+      b.onclick = () => fillDraft(ex);
+      exWrap.append(b);
+    }
+    item.append(exWrap);
+    pubItems.push(item);
+  }
+  addGroup("Public corpora", pubItems);
+
+  // Kernel Lens
+  if (exploreData.lens && match(exploreData.lens.title, exploreData.lens.description, "kernel lens")) {
+    const item = el("div", "explore-item");
+    const head = el("div", "explore-item-head");
+    head.append(el("span", "explore-item-title", exploreData.lens.title));
+    const a = el("a", "btn ghost", "Open Kernel Lens →");
+    a.href = exploreData.lens.url || "lens";
+    head.append(a);
+    item.append(head, el("p", "explore-item-desc", exploreData.lens.description));
+    addGroup("Interactive lab", [item]);
+  }
+
+  // Admin read checks
+  if (exploreData.admin && Array.isArray(exploreData.admin_reads)) {
+    const readItems = [];
+    for (const r of exploreData.admin_reads) {
+      const exs = (r.examples || []).filter((e) => match(r.id, r.title, r.description, (r.args || []).join(" "), e));
+      if (!match(r.id, r.title, r.description, (r.args || []).join(" ")) && !exs.length) continue;
+      const item = el("div", "explore-item");
+      const head = el("div", "explore-item-head");
+      head.append(el("span", "explore-item-title", r.title + " (" + r.id + ")"));
+      head.append(el("span", "tag cmd", "cmd"));
+      item.append(head, el("p", "explore-item-desc", r.description));
+      if (r.args && r.args.length) item.append(el("div", "explore-args", "Args: " + r.args.join(", ")));
+      const exWrap = el("div", "explore-examples");
+      for (const ex of (exs.length ? exs : r.examples || [])) {
+        const b = el("button", "explore-ex", ex);
+        b.type = "button";
+        b.onclick = () => fillDraft(ex);
+        exWrap.append(b);
+      }
+      item.append(exWrap);
+      readItems.push(item);
+    }
+    addGroup("Admin read checks", readItems);
+  }
+
+  // Admin actions
+  if (exploreData.admin && Array.isArray(exploreData.admin_actions)) {
+    const actItems = [];
+    for (const a of exploreData.admin_actions) {
+      const argNames = Object.keys(a.args || {});
+      const exs = (a.examples || []).filter((e) => match(a.id, a.title, a.description, a.risk, argNames.join(" "), e));
+      if (!match(a.id, a.title, a.description, a.risk, argNames.join(" ")) && !exs.length) continue;
+      const item = el("div", "explore-item");
+      const head = el("div", "explore-item-head");
+      head.append(el("span", "explore-item-title", a.title + " (" + a.id + ")"));
+      const risk = ["low", "medium", "high"].includes(a.risk) ? a.risk : "medium";
+      head.append(el("span", "risk " + risk, risk + " risk"));
+      item.append(head, el("p", "explore-item-desc", a.description));
+      if (argNames.length) {
+        const argDesc = argNames.map((k) => {
+          const spec = a.args[k];
+          if (spec.values) return k + ": " + spec.values.join(" | ");
+          if (spec.min !== undefined) return k + ": " + spec.min + ".." + spec.max;
+          return k + ": " + spec.type;
+        }).join("  ·  ");
+        item.append(el("div", "explore-args", "Args: " + argDesc));
+      }
+      const exWrap = el("div", "explore-examples");
+      for (const ex of (exs.length ? exs : a.examples || [])) {
+        const b = el("button", "explore-ex", ex);
+        b.type = "button";
+        b.onclick = () => fillDraft(ex);
+        exWrap.append(b);
+      }
+      item.append(exWrap);
+      actItems.push(item);
+    }
+    addGroup("Admin actions (confirm before running)", actItems);
+  }
+
+  if (!body.children.length) {
+    body.append(el("p", "muted", "No matching corpora, checks, or actions."));
+  }
+}
+
+$("explorebtn").onclick = () => openExplore();
+$("explore-close").onclick = () => setExplore(false);
+$("explore-backdrop").addEventListener("click", (e) => {
+  if (e.target === $("explore-backdrop")) setExplore(false);
+});
+$("explore-search").addEventListener("input", (e) => renderExplore(e.target.value));
+
 $("loginform").addEventListener("submit", async (e) => {
   e.preventDefault();
   $("adminmsg").textContent = "";
@@ -564,6 +810,8 @@ $("logout").onclick = async () => {
   state.statusSeq++;
   applyStatus({ admin: false, admin_enabled: state.adminEnabled, files: state.files });
   clearAdmin(false);
+  exploreData = null;
+  setExplore(false);
   render();
   setPop(false);
   logoutRequest = (async () => {

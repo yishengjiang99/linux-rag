@@ -790,6 +790,13 @@ def _handle(conn):
                              separators=(",", ":")).encode()
             conn.sendall(struct.pack("!I", len(raw)) + raw)
             return
+        if line.startswith(b"ACTION "):
+            conn.settimeout(120)
+            from rag import actions
+            raw = json.dumps(actions.handle_request(line[7:].decode("utf-8", "replace")),
+                             separators=(",", ":")).encode()
+            conn.sendall(struct.pack("!I", len(raw)) + raw)
+            return
         if line != b"PULL":
             return
         read_at, chunks = _cached_collect(collect_local, time.time)

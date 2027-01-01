@@ -18,14 +18,14 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
+ReadWritePaths=/var/log/linux-rag /etc/letsencrypt /var/lib/letsencrypt /var/log/letsencrypt
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictNamespaces=yes
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH
-# Unix socket only: MySQL is reached via the local mysqld socket, not TCP.
-# ss uses netlink. AF_INET/AF_INET6 are omitted on purpose.
-RestrictAddressFamilies=AF_UNIX AF_NETLINK
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_KILL CAP_SYS_NICE CAP_DAC_OVERRIDE CAP_FOWNER CAP_CHOWN
+# AF_UNIX for live socket + systemd + local mysqld; AF_NETLINK for ss; AF_INET/AF_INET6 for certbot ACME.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 
 [Install]
 WantedBy=multi-user.target

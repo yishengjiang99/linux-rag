@@ -106,7 +106,7 @@ class Index:
         if admin and cmds:
             for h in cmds:
                 h = dict(h)
-                h["corpus"] = "cmd"
+                h["corpus"] = "action" if h.get("corpus") == "action" else "cmd"
                 hits.append(h)
         if admin and live:
             for h in live:

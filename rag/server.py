@@ -10,7 +10,9 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from rag import cmds, grok, live, memory
+from urllib.parse import urlparse
+
+from rag import actions, cmds, grok, live, memory
 from rag.chunk import text_chunks
 from rag.ratelimit import DailyCap, Limiter
 from rag.search import Index, upload_db
@@ -27,11 +29,19 @@ UPLOAD_MAX = 1_000_000
 UPLOAD_FILES = 3
 SESSION_TTL = 2 * 3600
 MAX_SESSIONS = 5000
+ACTION_NONCE_TTL = 300
+ACTION_MAX_PER_HOUR = 10
+ACTION_UNIT_COOLDOWN = 60
+CANDIDATE_TOKEN_TTL = 300
+unit_cooldowns = {}
+unit_cooldowns_lock = threading.Lock()
 
 SYSTEM = """You are Linux RAG, answering questions about Linux (syscalls, kernel internals, man pages,
 and, for admins, one production server's nginx/systemd configs and logs).
 Sources labeled "cmd" are the redacted output of a fixed read-only command just run on this
-production server; the command and run time are in the source label. Prefer them for questions
+production server; the command and run time are in the source label.
+Sources labeled "action" are the redacted output of an admin-confirmed action just run on this
+production server; the command, exit code and run time are in the source label. Prefer them for questions
 about the server's current state, and do not tell the admin to run that command themselves.
 Sources labeled "live" were just read from this production server and redacted; the read time
 is in the source label. The hourly prod index is a slightly older copy of the same files.
@@ -109,6 +119,10 @@ def source_label(h):
         return f"{p}:{loc}", f"https://github.com/torvalds/linux/blob/{rev}/{p}#L{a}-L{b}"
     if c == "sys":
         return f"{p}:{loc} (sample snapshot)", ""
+    if c == "action":
+        when = live.format_read_at(h["ran_at"]) if h.get("ran_at") else "just now"
+        rc = h.get("exit_code", 0)
+        return f"{p} (action, exit {rc}, ran {when})", ""
     if c == "cmd":
         when = live.format_read_at(h["ran_at"]) if h.get("ran_at") else "just now"
         return f"{p} (cmd, ran {when})", ""
@@ -122,7 +136,7 @@ def source_label(h):
     return f"{p}:{loc}", ""
 
 
-def build_prompt(q, hits, history=""):
+def build_prompt(q, hits, history="", admin=False):
     parts, sources, used = [], [], 0
     for h in hits:
         # access-log reports hold 20 paths and 20 entries
@@ -139,7 +153,8 @@ def build_prompt(q, hits, history=""):
     user = "Sources:\n\n" + "\n\n".join(parts) + f"\n\nQuestion: {q}"
     if history:
         user = history + "\n\n" + user
-    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}], sources
+    sys_prompt = SYSTEM + "\n\n" + actions.PROMPT_SPEC if admin else SYSTEM
+    return [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], sources
 
 
 def new_session():
@@ -150,8 +165,13 @@ def new_session():
             del sessions[k]
         if len(sessions) >= MAX_SESSIONS:
             del sessions[min(sessions, key=lambda k: sessions[k]["last"])]
-        sessions[sid] = {"last": now, "admin": False, "files": [], "db": None,
-                         "lock": threading.Lock(), **memory.new_state()}
+        sessions[sid] = {
+            "last": now, "admin": False, "files": [], "db": None,
+            "sid_hash": hashlib.sha256(sid.encode()).hexdigest()[:16],
+            "action_nonces": {}, "candidate_tokens": {}, "action_sources": [],
+            "action_times": [], "certbot_dry_run_at": 0.0, "proc_term_at": {},
+            "lock": threading.Lock(), **memory.new_state(),
+        }
     return sid
 
 
@@ -187,6 +207,150 @@ def sync_privacy(s):
         return
     with session_lock(s):
         memory.drop_admin_history(s)
+        clear_action_state(s, keep_rate=True)
+
+def clear_action_state(s, keep_rate=False):
+    """Clear admin action state. Caller holds session_lock(s)."""
+    s["action_nonces"] = {}
+    s["candidate_tokens"] = {}
+    s["action_sources"] = []
+    s["certbot_dry_run_at"] = 0.0
+    s["proc_term_at"] = {}
+    if not keep_rate:
+        s["action_times"] = []
+
+
+def _validate_session_action(s, action_id, args, now):
+    """Re-validate action args against session tokens and prerequisites. Caller holds session_lock(s)."""
+    norm = actions.validate_args(action_id, args, require_token=True)
+    if action_id in ("proc_renice", "proc_term", "proc_kill"):
+        tok = s.get("candidate_tokens", {}).get(norm["candidate_token"])
+        if not tok or now > tok["expires_at"]:
+            raise actions.Rejected("candidate token missing or expired; run list_unit_procs first")
+        if tok["unit"] != norm["unit"]:
+            raise actions.Rejected("candidate token does not match unit")
+        pid = norm["pid"]
+        if pid not in tok["pids"]:
+            raise actions.Rejected("pid is not in candidate token")
+        if action_id in ("proc_term", "proc_kill") and tok["pids"][pid]:
+            raise actions.Rejected("cannot stop MainPID; use service_restart instead")
+        if action_id == "proc_kill":
+            t_term = s.get("proc_term_at", {}).get((norm["unit"], pid), 0.0)
+            if now - t_term > actions.PROC_TERM_WINDOW:
+                raise actions.Rejected("SIGKILL requires a confirmed SIGTERM for this process first")
+    elif action_id == "certbot_renew":
+        t_dry = s.get("certbot_dry_run_at", 0.0)
+        if now - t_dry > actions.CERTBOT_DRY_RUN_WINDOW:
+            raise actions.Rejected("certbot renew requires a successful certbot_dry_run within the last 10 minutes")
+    return norm
+
+
+def mint_proposal(s, action_id, args, why="", now=None):
+    """Validate and mint a single-use, session-bound nonce for one proposal. Caller holds session_lock(s)."""
+    now = time.time() if now is None else now
+    norm = _validate_session_action(s, action_id, args, now)
+    nonces = s.setdefault("action_nonces", {})
+    for k in [k for k, v in nonces.items() if now > v["expires_at"]]:
+        del nonces[k]
+    if len(nonces) >= 50:
+        oldest = min(nonces, key=lambda k: nonces[k]["expires_at"])
+        del nonces[oldest]
+    nonce = secrets.token_urlsafe(24)
+    meta = actions.ACTIONS[action_id]
+    argv = actions.preview_argv(action_id, norm)
+    expires_at = now + ACTION_NONCE_TTL
+    nonces[nonce] = {
+        "action_id": action_id,
+        "args": norm,
+        "argv": argv,
+        "title": meta["title"],
+        "why": (why or meta["description"])[:240],
+        "risk": meta["risk"],
+        "expires_at": expires_at,
+    }
+    safe_args = {k: v for k, v in norm.items() if k != "candidate_token"}
+    return {
+        "nonce": nonce,
+        "action_id": action_id,
+        "title": meta["title"],
+        "why": (why or meta["description"])[:240],
+        "argv": argv,
+        "risk": meta["risk"],
+        "args": safe_args,
+        "expires_at": int(expires_at),
+    }
+
+
+PUBLIC_CORPORA_EXPLORE = [
+    {
+        "id": "man",
+        "title": "Linux man pages",
+        "description": "Syscalls, library calls, file formats, and kernel interfaces (sections 2, 3, 4, 5, 7).",
+        "examples": [
+            "Which syscall creates a pipe with flags?",
+            "What does EPOLLEXCLUSIVE do?",
+            "Difference between MAP_PRIVATE and MAP_SHARED?",
+        ],
+    },
+    {
+        "id": "kdocs",
+        "title": "Kernel documentation",
+        "description": "Official Linux kernel Documentation/ (mm, scheduler, networking, proc, PSI).",
+        "examples": [
+            "What does Dirty in /proc/meminfo mean?",
+            "How do I read /proc/pressure/memory?",
+            "What does vm.swappiness do?",
+        ],
+    },
+    {
+        "id": "src",
+        "title": "Linux kernel source",
+        "description": "Core C implementation files from torvalds/linux with GitHub line citations.",
+        "examples": [
+            "Where does the kernel copy argv/envp during execve?",
+            "How does the kernel pick which process the OOM killer kills?",
+            "What does SO_REUSEPORT do and where is it implemented?",
+        ],
+    },
+    {
+        "id": "sys",
+        "title": "Sample Linux snapshot",
+        "description": "Redacted /proc, /sys, and /etc examples from a real Linux machine.",
+        "examples": [
+            "Show me what /proc/meminfo looks like and explain Active vs Inactive.",
+            "What does /proc/loadavg show?",
+        ],
+    },
+]
+
+ADMIN_READS_EXPLORE = [
+    {"id": "tls_expiry", "title": "TLS certificate expiry", "description": "Check expiration dates of Let's Encrypt certificates.", "args": [], "examples": ["When do the TLS certs expire?"]},
+    {"id": "disk", "title": "Disk & inode usage", "description": "Run df -h and df -i on production.", "args": [], "examples": ["Is the disk or inode usage close to full?"]},
+    {"id": "memory", "title": "Memory & swap", "description": "Run free -m on production.", "args": [], "examples": ["How much RAM and swap is free right now?"]},
+    {"id": "failed_units", "title": "Failed systemd units", "description": "List failed systemd units with systemctl --failed.", "args": [], "examples": ["Which services failed recently?"]},
+    {"id": "oom_kills", "title": "Kernel OOM kills", "description": "Search the last 7 days of kernel logs for OOM killer events.", "args": [], "examples": ["Were any processes OOM-killed recently?"]},
+    {"id": "nginx_access", "title": "Nginx access summary", "description": "Summarize 4xx, 5xx, or all nginx access-log paths over 15m/1h/6h/24h.", "args": ["status", "window"], "examples": ["What are the top 4xx URIs in the last day?"]},
+    {"id": "nginx_5xx", "title": "Nginx 5xx errors", "description": "Summarize 5xx responses from nginx access logs.", "args": ["status", "window"], "examples": ["What are the top 5xx paths in the last hour?"]},
+    {"id": "journal_unit", "title": "Service journal logs", "description": "Read recent redacted journalctl logs for an allowlisted service.", "args": ["unit", "window"], "examples": ["Any errors in the finalcut logs in the last hour?"]},
+    {"id": "action_log", "title": "Admin action audit log", "description": "Read recent entries from /var/log/linux-rag/actions.log.", "args": ["window"], "examples": ["What actions ran today?"]},
+]
+
+
+def explore_payload(is_admin):
+    out = {
+        "admin": bool(is_admin),
+        "public_corpora": PUBLIC_CORPORA_EXPLORE,
+        "lens": {
+            "title": "Kernel Lens",
+            "description": "Live visual Linux experiments in the browser: memory pages, CPU scheduler, pipes & epoll, files, and TCP half-closes.",
+            "url": "lens",
+        },
+    }
+    if is_admin:
+        out["admin_reads"] = ADMIN_READS_EXPLORE
+        out["admin_actions"] = actions.action_catalog()
+    return out
+
 
 
 def snapshot_history(s):
@@ -390,6 +554,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, THEME_JS, "application/javascript")
         if p == "/api/health":
             return self.send(200, {"ok": True, "corpora": sorted(index.dbs)})
+        if p == "/api/explore":
+            s, hdr = self.session()
+            sync_privacy(s)
+            return self.send(200, explore_payload(bool(s and s["admin"])), extra=hdr)
         if p == "/api/status":
             s, hdr = self.session()
             sync_privacy(s)
@@ -443,6 +611,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if p == "/api/ask":
                 return self.ask(ip)
+            if p == "/api/action":
+                return self.run_action(ip)
             if p == "/api/upload":
                 return self.upload(ip)
             if p == "/api/upload/clear":
@@ -461,12 +631,14 @@ class Handler(BaseHTTPRequestHandler):
                         if changed:
                             s["conv_gen"] += 1
                         memory.drop_admin_history(s)
+                        clear_action_state(s)
                 return self.send(200, {"ok": True})
             if p == "/api/chat/reset":
                 s, hdr = self.session()
                 if s:
                     with session_lock(s):
                         memory.reset(s)
+                        clear_action_state(s, keep_rate=True)
                 return self.send(200, {"ok": True}, extra=hdr)
         except ValueError as e:
             return self.err(400, str(e))
@@ -504,9 +676,13 @@ class Handler(BaseHTTPRequestHandler):
                 live_hits = live.search(search_q)
             except Exception as e:
                 print(f"live collect error: {type(e).__name__}", flush=True)
+        action_hits = []
+        if was_admin:
+            with session_lock(s):
+                action_hits = list(s.get("action_sources", []))
         with index_lock:
-            hits = index.search(search_q, admin=was_admin, uploads=s["db"], live=live_hits, cmds=cmd_hits)
-        messages, sources = build_prompt(q, hits, history)
+            hits = index.search(search_q, admin=was_admin, uploads=s["db"], live=live_hits, cmds=action_hits + cmd_hits)
+        messages, sources = build_prompt(q, hits, history, admin=was_admin)
         if not grok_slots.acquire(timeout=20):
             return self.err(503, "busy, try again")
         try:
@@ -516,24 +692,173 @@ class Handler(BaseHTTPRequestHandler):
             return self.err(502, "model call failed, try again")
         finally:
             grok_slots.release()
+        raw_proposals = []
+        if was_admin:
+            answer, raw_proposals = actions.extract_proposals(answer)
         admin_turn = memory.turn_is_admin(was_admin or used_admin_history, sources)
         print(f"ask ok tokens={usage.get('total_tokens')} sources={len(sources)} admin={admin_turn}", flush=True)
+        proposals = []
         with session_lock(s):
             if not s.get("admin"):
                 memory.drop_admin_history(s)
+                clear_action_state(s, keep_rate=True)
             stale = (gen != s["conv_gen"] or was_admin != bool(s["admin"])
                      or (admin_turn and not s["admin"]))
             aged = False
             if not stale:
                 aged = memory.remember(s, {"q": q, "answer": answer, "admin": admin_turn}, s["admin"])
+                if was_admin and s.get("admin"):
+                    now = time.time()
+                    for p in raw_proposals:
+                        try:
+                            proposals.append(mint_proposal(s, p["action_id"], p["args"], p["why"], now=now))
+                        except actions.Rejected:
+                            continue
         if stale:
             return self.send(409, {"error": "The conversation or admin session changed. Ask again."}, extra=hdr)
         out = {"answer": answer, "sources": sources, "remaining": ask_cap.remaining(ip)}
+        if proposals:
+            out["proposals"] = proposals
         if rewritten:
             out["search_query"] = search_q
         self.send(200, out, extra=hdr)
         if aged:
             schedule_distill(s)
+
+    def check_origin(self):
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        host = self.headers.get("Host", "")
+        parsed = urlparse(origin)
+        return bool(host and parsed.netloc == host)
+
+    def run_action(self, ip):
+        if not self.check_origin():
+            return self.err(403, "origin mismatch")
+        s, hdr = self.session()
+        if not s or not s.get("admin"):
+            return self.err(403, "admin login required")
+        d = self.body_json(4096)
+        nonce = str(d.get("nonce", "")).strip()
+        if not nonce:
+            return self.err(400, "missing action nonce")
+        now = time.time()
+        with session_lock(s):
+            if not s.get("admin"):
+                return self.err(403, "admin login required")
+            entry = s.get("action_nonces", {}).pop(nonce, None)
+            if entry is None:
+                return self.err(400, "invalid or already used action nonce")
+            if now > entry["expires_at"]:
+                return self.err(400, "action confirmation expired")
+            action_id = entry["action_id"]
+            try:
+                norm_args = _validate_session_action(s, action_id, entry["args"], now)
+            except actions.Rejected as e:
+                return self.err(400, str(e))
+            times = [t for t in s.get("action_times", []) if now - t < 3600]
+            if len(times) >= ACTION_MAX_PER_HOUR:
+                s["action_times"] = times
+                return self.err(429, f"action rate limit reached (max {ACTION_MAX_PER_HOUR}/hour)")
+            if action_id in ("service_reload", "service_restart"):
+                unit = norm_args["unit"]
+                with unit_cooldowns_lock:
+                    last = unit_cooldowns.get(unit, 0.0)
+                    if now - last < ACTION_UNIT_COOLDOWN:
+                        wait = int(ACTION_UNIT_COOLDOWN - (now - last)) + 1
+                        return self.err(429, f"{unit} is on cooldown; wait {wait}s")
+                    unit_cooldowns[unit] = now
+            times.append(now)
+            s["action_times"] = times
+            sid_hash = s.get("sid_hash", "")
+            gen = s["conv_gen"]
+
+        try:
+            res = actions.run_remote(action_id, norm_args, session_hash=sid_hash)
+        except Exception as e:
+            print(f"action error: {type(e).__name__}", flush=True)
+            return self.err(502, "action helper failed")
+
+        if not res.get("cmd") and res.get("error"):
+            return self.err(400, str(res["error"]))
+
+        ran_at = res.get("ran_at") or time.time()
+        rc = res.get("exit_code", 1)
+        cmd_str = res.get("cmd", action_id)
+        output = res.get("output", "")
+        followups = []
+        cand_token = None
+
+        with session_lock(s):
+            if not s.get("admin") or gen != s["conv_gen"]:
+                return self.send(409, {"error": "The admin session changed while the action ran."}, extra=hdr)
+            if action_id == "list_unit_procs" and isinstance(res.get("candidates"), list) and res["candidates"]:
+                cand_token = secrets.token_urlsafe(18)
+                toks = s.setdefault("candidate_tokens", {})
+                for k in [k for k, v in toks.items() if now > v["expires_at"]]:
+                    del toks[k]
+                toks[cand_token] = {
+                    "unit": norm_args["unit"],
+                    "pids": {int(c["pid"]): bool(c.get("is_main")) for c in res["candidates"]},
+                    "expires_at": time.time() + CANDIDATE_TOKEN_TTL,
+                }
+                output = output + f"\ncandidate_token: {cand_token} (valid 5 min for {norm_args['unit']})"
+            if action_id == "certbot_dry_run" and rc == 0:
+                s["certbot_dry_run_at"] = time.time()
+                try:
+                    followups.append(mint_proposal(
+                        s, "certbot_renew", {},
+                        "Dry run succeeded; confirm to run real certbot renew.",
+                    ))
+                except actions.Rejected:
+                    pass
+            if action_id == "proc_term" and rc == 0:
+                s.setdefault("proc_term_at", {})[(norm_args["unit"], norm_args["pid"])] = time.time()
+                try:
+                    followups.append(mint_proposal(
+                        s, "proc_kill", norm_args,
+                        f"SIGTERM sent to PID {norm_args['pid']}. Confirm only if it is still running and needs SIGKILL.",
+                    ))
+                except actions.Rejected:
+                    pass
+
+            hit = {
+                "corpus": "action",
+                "title": f"action {action_id}",
+                "path": cmd_str,
+                "loc": "output",
+                "body": output,
+                "ran_at": ran_at,
+                "exit_code": rc,
+                "score": -1000.0,
+            }
+            srcs = s.setdefault("action_sources", [])
+            srcs.append(hit)
+            if len(srcs) > 5:
+                del srcs[:-5]
+            memory.remember(
+                s,
+                {"q": f"[confirmed action] {action_id}", "answer": f"Ran {cmd_str} (exit {rc}).", "admin": True},
+                True,
+            )
+
+        label, _ = source_label(hit)
+        out = {
+            "ok": bool(res.get("ok")),
+            "action_id": action_id,
+            "cmd": cmd_str,
+            "exit_code": rc,
+            "duration_ms": res.get("duration_ms", 0),
+            "ran_at": ran_at,
+            "output": output,
+            "source": {"n": 1, "corpus": "action", "label": label, "url": ""},
+        }
+        if cand_token:
+            out["candidate_token"] = cand_token
+        if followups:
+            out["proposals"] = followups
+        self.send(200, out, extra=hdr)
 
     def upload(self, ip):
         if not upload_limit.allow(ip):
