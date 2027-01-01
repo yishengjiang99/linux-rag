@@ -24,5 +24,8 @@ ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
+# /etc/linux-rag is 0700; systemd provides this key to each service without changing that directory.
+LoadCredential=action.key:/etc/linux-rag/action.key
+
 [Install]
 WantedBy=multi-user.target

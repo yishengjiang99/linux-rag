@@ -18,14 +18,18 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
+ReadWritePaths=/var/log/linux-rag
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictNamespaces=yes
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH
-# Unix socket only: MySQL is reached via the local mysqld socket, not TCP.
-# ss uses netlink. AF_INET/AF_INET6 are omitted on purpose.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_KILL CAP_SYS_NICE
+# AF_UNIX: live socket, systemd/D-Bus and local mysqld. AF_NETLINK: ss.
+# Certbot runs in a separate transient unit, so AF_INET/AF_INET6 are omitted.
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+# /etc/linux-rag is 0700; systemd provides this key to each service without changing that directory.
+LoadCredential=action.key:/etc/linux-rag/action.key
 
 [Install]
 WantedBy=multi-user.target

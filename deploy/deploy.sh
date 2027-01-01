@@ -21,6 +21,23 @@ id linux-rag >/dev/null 2>&1 || useradd --system --home /var/lib/linux-rag --she
 install -d -m 755 -o root -g root /opt/linux-rag
 install -d -m 750 -o linux-rag -g linux-rag /var/lib/linux-rag
 install -d -m 700 -o root -g root /etc/linux-rag
+install -d -m 750 -o root -g root /var/log/linux-rag
+if [ ! -e /etc/linux-rag/action.key ] && [ ! -L /etc/linux-rag/action.key ]; then
+  python3 - <<'PY'
+import grp, os, secrets, tempfile
+path = "/etc/linux-rag/action.key"
+fd, tmp = tempfile.mkstemp(prefix=".action-key-", dir="/etc/linux-rag")
+try:
+    with os.fdopen(fd, "w") as f:
+        f.write(secrets.token_hex(32) + "\n")
+        f.flush()
+        os.fchown(f.fileno(), 0, grp.getgrnam("linux-rag").gr_gid)
+        os.fchmod(f.fileno(), 0o640)
+    os.link(tmp, path)  # never replace an existing key
+finally:
+    os.unlink(tmp)
+PY
+fi
 touch /etc/linux-rag/secrets
 chmod 600 /etc/linux-rag/secrets
 chown root:root /etc/linux-rag/secrets

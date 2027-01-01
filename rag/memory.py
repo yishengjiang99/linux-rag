@@ -5,7 +5,7 @@ SUMMARY_CAP = 1200
 ANSWER_CAP = 1500
 RECENT_MAX = 2
 QUERY_CAP = 300
-PRIVATE_CORPORA = ("cmd", "live", "prod")
+PRIVATE_CORPORA = ("action", "cmd", "live", "prod")
 
 REFERENCE = re.compile(
     r"\b(it|its|it's|they|them|their|this|that|those|these|more|same|also|above|previous|"

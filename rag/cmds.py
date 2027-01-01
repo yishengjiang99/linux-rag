@@ -50,6 +50,7 @@ TEMPLATES = {
     "nginx_access": ("status", "window"),
     "nginx_5xx": ("status", "window"),  # alias, defaults to 5xx
     "journal_unit": ("unit", "window"),
+    "action_log": ("window",),
 }
 
 
@@ -92,6 +93,11 @@ def validate(template, args, units=None):
         raise Rejected("unexpected argument")
     if not names:
         return {}
+    if template == "action_log":
+        window = args.get("window", "24h")
+        if not isinstance(window, str) or window not in WINDOWS:
+            raise Rejected("window not allowed")
+        return {"window": window}
     if template in ("nginx_access", "nginx_5xx"):
         status = args.get("status", "5xx" if template == "nginx_5xx" else "4xx")
         window = args.get("window", "1h")
@@ -184,6 +190,9 @@ def match(question, units=None):
         add("failed_units")
     if re.search(r"\boom\b|out[- ]of[- ]memory|oom[- ]kill", q):
         add("oom_kills")
+    if re.search(r"\b(actions?|audit[ _-]?log)\b", q) and re.search(
+            r"\b(ran|run|executed|today|recent|history|log|last|past|yesterday|what)\b", q):
+        add("action_log", {"window": _window(q)})
     access = _access_picks(q)
     picks.extend(access)
     # questions about requests go to the access log; the unit journal only has service messages
@@ -542,6 +551,11 @@ def execute(template, args, cfg=None, ccfg=None, clock=time.time):
         shown, text = access_report(cfg["nginx_access"], args["status"], args["window"],
                                     ran_at, timeout, cap)
         cmds.append(shown)
+        parts.append(text)
+    elif template == "action_log":
+        from rag import actions
+        text = actions.read_audit_log(window_seconds=WINDOW_SECONDS[args["window"]], clock=clock)
+        cmds.append(f"action_log --since {args['window']}")
         parts.append(text)
     elif template == "journal_unit":
         run(["journalctl", "-u", args["unit"], "--since", WINDOWS[args["window"]], "--no-pager",
