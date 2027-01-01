@@ -1,9 +1,11 @@
 import http.client
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from rag.index import write_db
 
@@ -66,6 +68,107 @@ class ServerTest(unittest.TestCase):
         st, _, _, r = self.req("GET", "/rag")
         self.assertEqual((st, r.getheader("Location")), (301, "/rag/"))
         self.assertEqual(self.req("GET", "/rag/app.js")[0], 200)
+
+    def test_lens_assets_and_offline_mode(self):
+        with patch.object(server, "LENS_LIVE", False):
+            for prefix in ("", "/rag"):
+                status, page, _, headers = self.req("GET", prefix + "/lens")
+                self.assertEqual(status, 200)
+                self.assertIn(b'Kernel Lens', page)
+                self.assertIn("script-src 'self'", headers.getheader("Content-Security-Policy"))
+                self.assertEqual(self.req("GET", prefix + "/lens.js")[0], 200)
+                self.assertEqual(self.req("GET", prefix + "/lens.css")[0], 200)
+                self.assertEqual(self.req("GET", prefix + "/lens.json")[1]["frames"][0]["id"], 0)
+                self.assertEqual(self.req("GET", prefix + "/api/lens")[0], 204)
+                self.assertEqual(self.req("GET", prefix + "/lens/")[3].getheader("Location"), prefix + "/lens")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux streaming")
+    def test_lens_stream_is_public_lab_only(self):
+        from rag import lens
+
+        feed = lens.Feed(capacity=1, interval=0.03)
+        with patch.object(lens, "feed", feed), patch.object(server, "LENS_LIVE", True), \
+                patch.object(server.live, "search") as live, patch.object(server.cmds, "sources_for") as cmds:
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+            r = None
+            try:
+                c.request("GET", "/rag/api/lens?file=/etc/passwd&cmd=ignored")
+                r = c.getresponse()
+                self.assertEqual(r.status, 200)
+                self.assertEqual(r.getheader("Content-Type"), "text/event-stream")
+                self.assertEqual(r.getheader("X-Accel-Buffering"), "no")
+                self.assertIsNone(r.getheader("Set-Cookie"))
+                for _ in range(2):
+                    line = r.readline()
+                    self.assertTrue(line.startswith(b"data: "))
+                    self.assertEqual(r.readline(), b"\n")
+                    packet = json.loads(line[6:])
+                    self.assertEqual(set(packet), {"page", "interval", "frame"})
+                    self.assertEqual(set(packet["frame"]), {"mem", "sched", "tcp", "file", "pipe", "id", "t"})
+                    self.assertNotIn(b"SECRETPRODLINE", line)
+                self.assertEqual(self.req("GET", "/api/lens")[0], 503)
+                live.assert_not_called()
+                cmds.assert_not_called()
+            finally:
+                if r is not None:
+                    r.close()
+                c.close()
+            with feed.condition:
+                self.assertTrue(feed.condition.wait_for(lambda: feed.readers == 0, timeout=3))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux streaming")
+    def test_lens_per_ip_cap_and_release(self):
+        from rag import lens
+
+        feed = lens.Feed(capacity=24, interval=0.03)
+        conns = []
+        with patch.object(lens, "feed", feed), patch.object(server, "LENS_LIVE", True), \
+                patch.object(server, "LENS_PER_IP", 2):
+            try:
+                for _ in range(2):
+                    c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+                    c.request("GET", "/rag/api/lens", headers={"X-Real-IP": "203.0.113.8"})
+                    r = c.getresponse()
+                    self.assertEqual(r.status, 200)
+                    self.assertEqual(r.getheader("Cache-Control"), "no-cache")
+                    self.assertEqual(r.getheader("X-Accel-Buffering"), "no")
+                    conns.append((c, r))
+                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+                c.request("GET", "/rag/api/lens", headers={"X-Real-IP": "203.0.113.8"})
+                r = c.getresponse()
+                self.assertEqual(r.status, 429)
+                c.close()
+                other = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+                other.request("GET", "/rag/api/lens", headers={"X-Real-IP": "203.0.113.9"})
+                ro = other.getresponse()
+                self.assertEqual(ro.status, 200)
+                conns.append((other, ro))
+            finally:
+                for c, r in conns:
+                    r.close()
+                    c.close()
+            with feed.condition:
+                self.assertTrue(feed.condition.wait_for(lambda: feed.readers == 0, timeout=3))
+            self.assertEqual(server.lens_ips, {})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux streaming")
+    def test_lens_stream_ends_at_max_duration(self):
+        from rag import lens
+
+        feed = lens.Feed(capacity=2, interval=0.03)
+        with patch.object(lens, "feed", feed), patch.object(server, "LENS_LIVE", True), \
+                patch.object(server, "LENS_STREAM_SECONDS", 0.2):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+            try:
+                c.request("GET", "/rag/api/lens")
+                r = c.getresponse()
+                self.assertEqual(r.status, 200)
+                body = r.read()
+                self.assertIn(b"data: ", body)
+            finally:
+                c.close()
+            with feed.condition:
+                self.assertTrue(feed.condition.wait_for(lambda: feed.readers == 0, timeout=3))
 
     def test_ask_cites_and_caps(self):
         ip = "198.51.100.20"

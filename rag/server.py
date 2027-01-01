@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import secrets
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -60,6 +61,34 @@ upload_limit = Limiter(10)
 ask_cap = DailyCap(int(os.environ.get("RAG_PER_IP_DAILY", "20")), int(os.environ.get("RAG_GLOBAL_DAILY", "400")))
 sessions = {}
 sessions_lock = threading.Lock()
+LENS_HTML = (ROOT / "web" / "lens.html").read_bytes()
+LENS_JS = (ROOT / "web" / "lens.js").read_bytes()
+LENS_CSS = (ROOT / "web" / "lens.css").read_bytes()
+LENS_REPLAY = (ROOT / "samples" / "lens.json").read_bytes()
+# Emergency off switch only. Live unless explicitly set to 0.
+LENS_LIVE = sys.platform.startswith("linux") and os.environ.get("RAG_LENS_LIVE", "1") != "0"
+LENS_PER_IP = 4
+LENS_STREAM_SECONDS = 600
+lens_ips = {}
+lens_ips_lock = threading.Lock()
+
+
+def lens_ip_acquire(ip):
+    with lens_ips_lock:
+        n = lens_ips.get(ip, 0)
+        if n >= LENS_PER_IP:
+            return False
+        lens_ips[ip] = n + 1
+        return True
+
+
+def lens_ip_release(ip):
+    with lens_ips_lock:
+        n = lens_ips.get(ip, 0) - 1
+        if n <= 0:
+            lens_ips.pop(ip, None)
+        else:
+            lens_ips[ip] = n
 PAGE = (ROOT / "web" / "index.html").read_bytes()
 APP_JS = (ROOT / "web" / "app.js").read_bytes()
 THEME_JS = (ROOT / "web" / "theme.js").read_bytes()
@@ -306,7 +335,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store" if "json" in ctype else "no-cache")
         if ctype == "text/html":
             self.send_header("Content-Security-Policy",
-                             "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; "
+                             "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
                              "img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
@@ -343,6 +372,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(301, b"", "text/plain", {"Location": "/rag/"})
         if p in ("/", "/index.html"):
             return self.send(200, PAGE, "text/html")
+        if p == "/lens":
+            return self.send(200, LENS_HTML, "text/html")
+        if p == "/lens/":
+            return self.send(301, b"", "text/plain", {"Location": self.prefix + "/lens"})
+        if p == "/lens.js":
+            return self.send(200, LENS_JS, "application/javascript")
+        if p == "/lens.css":
+            return self.send(200, LENS_CSS, "text/css")
+        if p == "/lens.json":
+            return self.send(200, LENS_REPLAY)
+        if p == "/api/lens":
+            return self.lens_stream()
         if p == "/app.js":
             return self.send(200, APP_JS, "application/javascript")
         if p == "/theme.js":
@@ -356,6 +397,43 @@ class Handler(BaseHTTPRequestHandler):
                                    "remaining": ask_cap.remaining(self.ip()), "model": MODEL,
                                    "admin_enabled": len(os.environ.get("RAG_ADMIN_PASSWORD", "")) >= 12}, extra=hdr)
         self.err(404, "not found")
+
+    def lens_stream(self):
+        # Public, fixed lab only. Independent of login, the live helper and the LLM.
+        if not LENS_LIVE:
+            return self.send(204, b"", "text/plain")
+        from rag import lens
+        ip = self.ip()
+        if not lens_ip_acquire(ip):
+            return self.err(429, "too many lab streams from this address")
+        joined = False
+        try:
+            if not lens.feed.join():
+                return self.err(503, "lab busy")
+            joined = True
+            self.close_connection = True
+            self.connection.settimeout(4)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            previous = None
+            deadline = time.monotonic() + LENS_STREAM_SECONDS
+            while time.monotonic() < deadline:
+                packet = lens.feed.wait(previous)
+                if packet is None:
+                    break
+                self.wfile.write(packet)
+                if packet is not lens.HEARTBEAT:
+                    previous = packet
+        except (TimeoutError, ConnectionError, BrokenPipeError):
+            pass
+        finally:
+            if joined:
+                lens.feed.leave()
+            lens_ip_release(ip)
 
     def do_POST(self):
         ip = self.ip()
@@ -495,10 +573,18 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     host = os.environ.get("RAG_HOST", "127.0.0.1")
     port = int(os.environ.get("RAG_PORT", "8795"))
+    if sys.platform.startswith("linux"):
+        from rag import lens
+        lens.sweep_dead_temp_roots()
     srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads = True
     print(f"linux-rag on http://{host}:{port}/rag/ corpora={sorted(index.dbs)} model={MODEL}", flush=True)
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    finally:
+        if LENS_LIVE:
+            from rag import lens
+            lens.remove_private_temp_root()
 
 
 if __name__ == "__main__":
