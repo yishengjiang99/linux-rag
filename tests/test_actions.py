@@ -103,16 +103,78 @@ class ActionsUnitTest(unittest.TestCase):
 
             r_dry = actions.execute("certbot_dry_run", {}, clock=lambda: t[0], log_path=self.log_path)
             self.assertTrue(r_dry["ok"])
-            self.assertEqual(calls, [["certbot", "renew", "--dry-run"]])
+            self.assertEqual(len(calls), 1)
+            self.assertRegex(calls[0][5], r"^--unit=linux-rag-certbot-[0-9a-f]{16}$")
+            self.assertEqual(calls[0], [
+                "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet", calls[0][5],
+                "-p", "TimeoutStartSec=120", "-p", "RuntimeMaxSec=120",
+                "/usr/bin/certbot", "renew", "--dry-run", "--non-interactive"])
 
             t[0] += 120.0
             r_real = actions.execute("certbot_renew", {}, clock=lambda: t[0], log_path=self.log_path)
             self.assertTrue(r_real["ok"])
-            self.assertEqual(calls[-1], ["certbot", "renew"])
+            self.assertRegex(calls[-1][5], r"^--unit=linux-rag-certbot-[0-9a-f]{16}$")
+            self.assertEqual(calls[-1], [
+                "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet", calls[-1][5],
+                "-p", "TimeoutStartSec=120", "-p", "RuntimeMaxSec=120",
+                "/usr/bin/certbot", "renew", "--non-interactive"])
+            self.assertNotEqual(calls[0][5], calls[-1][5])
 
             t[0] += 700.0  # > 10 minutes
             with self.assertRaises(actions.Rejected):
                 actions.execute("certbot_renew", {}, clock=lambda: t[0], log_path=self.log_path)
+
+    def test_failed_certbot_transient_unit_does_not_allow_renew(self):
+        with patch.object(actions, "run_argv", return_value=(1, "renewal failed", "")) as run:
+            r = actions.execute("certbot_dry_run", {}, log_path=self.log_path)
+            self.assertFalse(r["ok"])
+            with self.assertRaises(actions.Rejected):
+                actions.execute("certbot_renew", {}, log_path=self.log_path)
+            self.assertEqual(run.call_count, 1)
+
+    def test_web_server_restart_is_audited_before_nonblocking_request(self):
+        calls = []
+
+        def fake_run(argv, timeout=15, max_bytes=65536):
+            calls.append(argv)
+            lines = Path(self.log_path).read_text().splitlines()
+            self.assertEqual(len(lines), 1)
+            rec = json.loads(lines[0])
+            self.assertEqual(rec["action"], "service_restart")
+            self.assertEqual(rec["args"], {"unit": "linux-rag.service"})
+            self.assertEqual(rec["session_hash"], "abc123")
+            return 0, "", ""
+
+        args = {"unit": "linux-rag.service"}
+        expected = ["systemctl", "--no-block", "restart", "linux-rag.service"]
+        with patch.object(actions, "run_argv", side_effect=fake_run):
+            r = actions.execute("service_restart", args, session_hash="abc123", log_path=self.log_path)
+        self.assertTrue(r["ok"])
+        self.assertEqual(calls, [expected])
+        self.assertIn("restart scheduled", r["output"])
+        self.assertEqual(actions.preview_argv("service_restart", args), expected)
+        self.assertEqual(len(Path(self.log_path).read_text().splitlines()), 1)
+
+    def test_web_server_restart_aborts_if_audit_fails(self):
+        with patch.object(actions, "write_audit", side_effect=OSError("no log")), \
+                patch.object(actions, "run_argv") as run:
+            with self.assertRaises(actions.Rejected):
+                actions.execute("service_restart", {"unit": "linux-rag.service"}, log_path=self.log_path)
+            run.assert_not_called()
+
+    def test_helper_sandbox_keeps_minimal_permissions(self):
+        unit = Path(__file__).resolve().parent.parent / "deploy" / "linux-rag-live.service"
+        settings = {}
+        for line in unit.read_text().splitlines():
+            if line and not line.startswith(("#", "[")) and "=" in line:
+                k, _, v = line.partition("=")
+                settings[k] = v
+        self.assertEqual(settings["CapabilityBoundingSet"].split(),
+                         ["CAP_DAC_READ_SEARCH", "CAP_SYS_PTRACE", "CAP_KILL", "CAP_SYS_NICE"])
+        self.assertEqual(settings["RestrictAddressFamilies"].split(), ["AF_UNIX", "AF_NETLINK"])
+        self.assertEqual(settings["ReadWritePaths"].split(), ["/var/log/linux-rag"])
+        self.assertEqual(settings["ProtectSystem"], "strict")
+        self.assertEqual(settings["NoNewPrivileges"], "yes")
 
     def test_proc_kill_requires_prior_term_and_forbids_mainpid(self):
         calls = []

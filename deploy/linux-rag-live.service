@@ -18,14 +18,15 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=/var/log/linux-rag /etc/letsencrypt /var/lib/letsencrypt /var/log/letsencrypt
+ReadWritePaths=/var/log/linux-rag
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictNamespaces=yes
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_KILL CAP_SYS_NICE CAP_DAC_OVERRIDE CAP_FOWNER CAP_CHOWN
-# AF_UNIX for live socket + systemd + local mysqld; AF_NETLINK for ss; AF_INET/AF_INET6 for certbot ACME.
-RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_KILL CAP_SYS_NICE
+# AF_UNIX: live socket, systemd/D-Bus and local mysqld. AF_NETLINK: ss.
+# Certbot runs in a separate transient unit, so AF_INET/AF_INET6 are omitted.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

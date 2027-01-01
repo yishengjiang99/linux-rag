@@ -9,6 +9,7 @@ output caps, redaction, and an append-only audit log.
 import json
 import os
 import re
+import secrets
 import selectors
 import shlex
 import signal
@@ -303,6 +304,22 @@ def validate_args(action_id, args, *, require_token=True):
     return out
 
 
+def certbot_argv(dry_run, nonce=None):
+    # systemd starts this unit outside the helper's sandbox. Its default type is
+    # simple, so RuntimeMaxSec (not TimeoutStartSec) bounds the running command.
+    nonce = nonce or secrets.token_hex(8)
+    argv = [
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        f"--unit=linux-rag-certbot-{nonce}",
+        "-p", "TimeoutStartSec=120", "-p", "RuntimeMaxSec=120",
+        "/usr/bin/certbot", "renew",
+    ]
+    if dry_run:
+        argv.append("--dry-run")
+    argv.append("--non-interactive")
+    return argv
+
+
 def preview_argv(action_id, args):
     """Human-readable exact argv for display on the confirmation card."""
     if action_id == "service_reload":
@@ -314,6 +331,8 @@ def preview_argv(action_id, args):
         u = args["unit"]
         if u == "nginx.service":
             return ["nginx", "-t", "&&", "systemctl", "restart", u]
+        if u == "linux-rag.service":
+            return ["systemctl", "--no-block", "restart", u]
         return ["systemctl", "restart", u]
     if action_id == "trace_strace":
         return ["timeout", "-s", "INT", str(args["seconds"]), "strace", "-c", "-f", "-p", f"<{args['unit']}-cgroup-pids>"]
@@ -328,9 +347,9 @@ def preview_argv(action_id, args):
     if action_id == "proc_kill":
         return ["kill", "-KILL", str(args["pid"])]
     if action_id == "certbot_dry_run":
-        return ["certbot", "renew", "--dry-run"]
+        return certbot_argv(True, "<nonce>")
     if action_id == "certbot_renew":
-        return ["certbot", "renew"]
+        return certbot_argv(False, "<nonce>")
     raise Rejected("unknown action")
 
 
@@ -558,6 +577,7 @@ def execute(action_id, args, *, session_hash="", clock=time.time, cgroup_root=CG
     notes = []
     candidates = None
     dry_run_ok = False
+    audited = False
     rc = 0
 
     def step(argv, timeout=ACTION_DEFAULT_TIMEOUT):
@@ -587,6 +607,19 @@ def execute(action_id, args, *, session_hash="", clock=time.time, cgroup_root=CG
                 notes.append("aborted restart because nginx -t failed")
             else:
                 rc, _ = step(["systemctl", "restart", unit], timeout=30)
+        elif unit == "linux-rag.service":
+            # The web process may exit as soon as systemd queues the restart.
+            try:
+                write_audit(session_hash, action_id, args, 0, 0, ran_at=ran_at, log_path=log_path)
+            except OSError:
+                raise Rejected("could not write audit log; web server restart aborted")
+            audited = True
+            rc, _ = step(["systemctl", "--no-block", "restart", unit], timeout=10)
+            if rc == 0:
+                parts.append("restart scheduled")
+            else:
+                write_audit(session_hash, action_id, args, rc,
+                            int((time.monotonic() - started) * 1000), ran_at=ran_at, log_path=log_path)
         else:
             rc, _ = step(["systemctl", "restart", unit], timeout=30)
 
@@ -673,7 +706,7 @@ def execute(action_id, args, *, session_hash="", clock=time.time, cgroup_root=CG
         rc, _ = step(["kill", "-KILL", str(pid)], timeout=5)
 
     elif action_id == "certbot_dry_run":
-        rc, _ = step(["certbot", "renew", "--dry-run"], timeout=60)
+        rc, _ = step(certbot_argv(True), timeout=125)
         if rc == 0:
             dry_run_ok = True
             with _state_lock:
@@ -684,7 +717,7 @@ def execute(action_id, args, *, session_hash="", clock=time.time, cgroup_root=CG
             t_dry = _last_certbot_dry_run
         if ran_at - t_dry > CERTBOT_DRY_RUN_WINDOW:
             raise Rejected("certbot renew requires a successful certbot_dry_run within the last 10 minutes")
-        rc, _ = step(["certbot", "renew"], timeout=90)
+        rc, _ = step(certbot_argv(False), timeout=125)
 
     else:
         raise Rejected("unknown action")
@@ -699,10 +732,11 @@ def execute(action_id, args, *, session_hash="", clock=time.time, cgroup_root=CG
         output += "\n(" + "; ".join(notes) + ")"
     cmd_str = redact(" ; ".join(cmds_run))
 
-    try:
-        write_audit(session_hash, action_id, args, rc, duration_ms, ran_at=ran_at, log_path=log_path)
-    except OSError as e:
-        notes.append(f"audit log write failed: {type(e).__name__}")
+    if not audited:
+        try:
+            write_audit(session_hash, action_id, args, rc, duration_ms, ran_at=ran_at, log_path=log_path)
+        except OSError as e:
+            notes.append(f"audit log write failed: {type(e).__name__}")
 
     res = {
         "ok": rc == 0,
@@ -752,7 +786,7 @@ def run_remote(action_id, args, session_hash="", cfg=None):
         {"action_id": action_id, "args": args, "session_hash": session_hash},
         separators=(",", ":"),
     ).encode("utf-8")
-    timeout = 105 if action_id in ("certbot_dry_run", "certbot_renew") else 40
+    timeout = 135 if action_id in ("certbot_dry_run", "certbot_renew") else 40
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
         s.connect(sock_path)
