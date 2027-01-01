@@ -2,9 +2,11 @@
 
 All subprocess execution is mocked; no real actions ever run in tests.
 """
+from contextlib import ExitStack
 import http.client
 import json
 import os
+import signal
 import stat
 import tempfile
 import threading
@@ -26,8 +28,31 @@ class ActionsUnitTest(unittest.TestCase):
         cg_dir = os.path.join(self.cg_root, "system.slice", "finalcut.service")
         os.makedirs(cg_dir, exist_ok=True)
         Path(cg_dir, "cgroup.procs").write_text("4000\n4001\n4002\n")
+        self.proc = os.path.join(self.tmp.name, "proc")
+        for pid in (4000, 4001, 4002):
+            self.set_start(pid, 1000 + pid)
+        self.stack = ExitStack()
+        self.stack.enter_context(patch.object(actions, "PROC_ROOT", self.proc))
+        self.pidfd_open = self.stack.enter_context(patch.object(actions.os, "pidfd_open", side_effect=lambda pid: pid + 10000))
+        real_close = os.close
+        self.closed = []
+        def close(fd):
+            if fd in (14000, 14001, 14002):
+                self.closed.append(fd)
+            else:
+                real_close(fd)
+        self.stack.enter_context(patch.object(actions.os, "close", side_effect=close))
+        self.send_signal = self.stack.enter_context(patch.object(actions.signal, "pidfd_send_signal"))
+        self.setpriority = self.stack.enter_context(patch.object(actions.os, "setpriority"))
+
+    def set_start(self, pid, start):
+        d = Path(self.proc, str(pid))
+        d.mkdir(parents=True, exist_ok=True)
+        fields = ["S"] + ["0"] * 18 + [str(start)] + ["0"] * 5
+        Path(d, "stat").write_text(f"{pid} (worker (test)) " + " ".join(fields) + "\n")
 
     def tearDown(self):
+        self.stack.close()
         self.tmp.cleanup()
 
     def test_allowlist_enforcement(self):
@@ -196,12 +221,63 @@ class ActionsUnitTest(unittest.TestCase):
             with self.assertRaises(actions.Rejected):
                 actions.execute("proc_kill", {"unit": "finalcut.service", "pid": 4001}, cgroup_root=self.cg_root, log_path=self.log_path)
             # SIGTERM succeeds, then SIGKILL succeeds
-            r1 = actions.execute("proc_term", {"unit": "finalcut.service", "pid": 4001}, cgroup_root=self.cg_root, log_path=self.log_path)
+            args = {"unit": "finalcut.service", "pid": 4001}
+            with self.assertRaises(actions.Rejected):
+                actions.execute("proc_kill", args, start_time=5001, cgroup_root=self.cg_root, log_path=self.log_path)
+            r1 = actions.execute("proc_term", args, start_time=5001, cgroup_root=self.cg_root, log_path=self.log_path)
             self.assertTrue(r1["ok"])
-            self.assertIn(["kill", "-TERM", "4001"], calls)
-            r2 = actions.execute("proc_kill", {"unit": "finalcut.service", "pid": 4001}, cgroup_root=self.cg_root, log_path=self.log_path)
+            self.send_signal.assert_called_once_with(14001, signal.SIGTERM)
+            r2 = actions.execute("proc_kill", args, start_time=5001, cgroup_root=self.cg_root, log_path=self.log_path)
             self.assertTrue(r2["ok"])
-            self.assertIn(["kill", "-KILL", "4001"], calls)
+            self.send_signal.assert_called_with(14001, signal.SIGKILL)
+            self.assertEqual(self.closed, [14001, 14001])
+
+    def test_reused_pid_is_never_signaled_or_reniced(self):
+        def fake_run(argv, timeout=15, max_bytes=65536):
+            if argv[:2] == ["systemctl", "show"]:
+                return 0, "MainPID=4000\nControlGroup=/system.slice/finalcut.service\n", ""
+            if argv[0] == "ps":
+                return 0, "4000 1 0 0.1 1000 main\n4001 4000 0 99.0 5000 worker\n", ""
+            raise AssertionError(f"unexpected command: {argv}")
+
+        kw = dict(cgroup_root=self.cg_root, log_path=self.log_path)
+        base = {"unit": "finalcut.service", "pid": 4001}
+        with patch.object(actions, "run_argv", side_effect=fake_run):
+            listed = actions.execute("list_unit_procs", {"unit": "finalcut.service"}, **kw)
+            self.assertEqual({c["pid"]: c["start_time"] for c in listed["candidates"]}, {4000: 5000, 4001: 5001})
+            actions.execute("proc_term", base, start_time=5001, **kw)
+            self.send_signal.reset_mock()
+
+            # SIGKILL cannot inherit a SIGTERM sent to the previous process with this PID.
+            self.set_start(4001, 9000)
+            with self.assertRaises(actions.Rejected):
+                actions.execute("proc_kill", base, start_time=9000, **kw)
+            for action, extra in (("proc_term", {}), ("proc_renice", {"nice": 10})):
+                with self.assertRaisesRegex(actions.Rejected, "changed"):
+                    actions.execute(action, dict(base, **extra), start_time=5001, **kw)
+            self.send_signal.assert_not_called()
+            self.setpriority.assert_not_called()
+
+            # The process may also change just before renice applies the priority.
+            self.set_start(4001, 5001)
+            with patch.object(actions, "process_start_time", side_effect=[5001, 9000]):
+                with self.assertRaisesRegex(actions.Rejected, "changed"):
+                    actions.execute("proc_renice", dict(base, nice=10), start_time=5001, **kw)
+            self.setpriority.assert_not_called()
+
+            r = actions.execute("proc_renice", dict(base, nice=10), start_time=5001, **kw)
+            self.assertTrue(r["ok"])
+            self.setpriority.assert_called_once_with(os.PRIO_PROCESS, 4001, 10)
+            self.assertEqual(self.pidfd_open.call_count, len(self.closed))
+
+            # Moving out of the cgroup between the two checks also blocks the signal.
+            def move(pid):
+                Path(self.cg_root, "system.slice", "finalcut.service", "cgroup.procs").write_text("4000\n")
+                return pid + 10000
+            self.pidfd_open.side_effect = move
+            with self.assertRaisesRegex(actions.Rejected, "not inside"):
+                actions.execute("proc_term", base, start_time=5001, **kw)
+            self.send_signal.assert_not_called()
 
     def test_trace_redaction_and_cgroup_filtering(self):
         def fake_run(argv, timeout=15, max_bytes=65536):
@@ -345,7 +421,7 @@ class ActionsServerTest(unittest.TestCase):
                 {"total_tokens": 10},
             )
 
-        def fake_remote(action_id, args, session_hash="", cfg=None):
+        def fake_remote(action_id, args, session_hash="", **kwargs):
             return {
                 "ok": True,
                 "action_id": action_id,
@@ -402,14 +478,14 @@ class ActionsServerTest(unittest.TestCase):
         sid = ck.split("=", 1)[1]
         s = self.server.get_session(sid)
 
-        def fake_remote(action_id, args, session_hash="", cfg=None):
+        def fake_remote(action_id, args, session_hash="", **kwargs):
             if action_id == "list_unit_procs":
                 return {
                     "ok": True, "action_id": action_id, "cmd": "ps ...", "exit_code": 0,
                     "duration_ms": 10, "ran_at": time.time(), "output": "PID 4001 worker",
                     "candidates": [
-                        {"pid": 4000, "ppid": 1, "ni": "0", "pcpu": "0.1", "rss": 1000, "comm": "main", "is_main": True},
-                        {"pid": 4001, "ppid": 4000, "ni": "0", "pcpu": "99.0", "rss": 5000, "comm": "worker", "is_main": False},
+                        {"pid": 4000, "ppid": 1, "ni": "0", "pcpu": "0.1", "rss": 1000, "comm": "main", "is_main": True, "start_time": 5000},
+                        {"pid": 4001, "ppid": 4000, "ni": "0", "pcpu": "99.0", "rss": 5000, "comm": "worker", "is_main": False, "start_time": 5001},
                     ],
                 }
             return {
@@ -466,7 +542,7 @@ class ActionsServerTest(unittest.TestCase):
         sid = ck.split("=", 1)[1]
         s = self.server.get_session(sid)
 
-        def fake_remote(action_id, args, session_hash="", cfg=None):
+        def fake_remote(action_id, args, session_hash="", **kwargs):
             return {
                 "ok": True, "action_id": action_id, "cmd": action_id,
                 "exit_code": 0, "duration_ms": 5, "ran_at": time.time(), "output": "ok",

@@ -234,8 +234,11 @@ def _validate_session_action(s, action_id, args, now):
             raise actions.Rejected("pid is not in candidate token")
         if action_id in ("proc_term", "proc_kill") and tok["pids"][pid]:
             raise actions.Rejected("cannot stop MainPID; use service_restart instead")
+        start_time = tok.get("start_times", {}).get(pid)
+        if not isinstance(start_time, int):
+            raise actions.Rejected("process start time missing; run list_unit_procs first")
         if action_id == "proc_kill":
-            t_term = s.get("proc_term_at", {}).get((norm["unit"], pid), 0.0)
+            t_term = s.get("proc_term_at", {}).get((norm["unit"], pid, start_time), 0.0)
             if now - t_term > actions.PROC_TERM_WINDOW:
                 raise actions.Rejected("SIGKILL requires a confirmed SIGTERM for this process first")
     elif action_id == "certbot_renew":
@@ -753,6 +756,7 @@ class Handler(BaseHTTPRequestHandler):
             if now > entry["expires_at"]:
                 return self.err(400, "action confirmation expired")
             action_id = entry["action_id"]
+            previous_cooldown = None
             try:
                 norm_args = _validate_session_action(s, action_id, entry["args"], now)
             except actions.Rejected as e:
@@ -761,6 +765,11 @@ class Handler(BaseHTTPRequestHandler):
             if len(times) >= ACTION_MAX_PER_HOUR:
                 s["action_times"] = times
                 return self.err(429, f"action rate limit reached (max {ACTION_MAX_PER_HOUR}/hour)")
+            send_args = dict(norm_args)
+            start_time = None
+            if action_id in actions.PROCESS_ACTIONS:
+                start_time = s["candidate_tokens"][norm_args["candidate_token"]]["start_times"][norm_args["pid"]]
+                send_args["start_time"] = start_time
             if action_id in ("service_reload", "service_restart"):
                 unit = norm_args["unit"]
                 with unit_cooldowns_lock:
@@ -768,6 +777,7 @@ class Handler(BaseHTTPRequestHandler):
                     if now - last < ACTION_UNIT_COOLDOWN:
                         wait = int(ACTION_UNIT_COOLDOWN - (now - last)) + 1
                         return self.err(429, f"{unit} is on cooldown; wait {wait}s")
+                    previous_cooldown = unit_cooldowns.get(unit)
                     unit_cooldowns[unit] = now
             times.append(now)
             s["action_times"] = times
@@ -775,10 +785,30 @@ class Handler(BaseHTTPRequestHandler):
             gen = s["conv_gen"]
 
         try:
-            res = actions.run_remote(action_id, norm_args, session_hash=sid_hash)
+            res = actions.run_remote(action_id, send_args, session_hash=sid_hash,
+                                     nonce=nonce, expiry=entry["expires_at"])
+        except actions.NotDelivered as e:
+            # The nonce was removed above to prevent concurrent clicks. Nothing was sent.
+            with session_lock(s):
+                s["action_times"] = [t for t in s.get("action_times", []) if t != now]
+                restored = bool(s.get("admin") and gen == s["conv_gen"] and time.time() <= entry["expires_at"])
+                if restored:
+                    s.setdefault("action_nonces", {})[nonce] = entry
+            if action_id in ("service_reload", "service_restart"):
+                with unit_cooldowns_lock:
+                    unit = norm_args["unit"]
+                    if unit_cooldowns.get(unit) == now:
+                        if previous_cooldown is None:
+                            unit_cooldowns.pop(unit, None)
+                        else:
+                            unit_cooldowns[unit] = previous_cooldown
+            message = f"{e}. The action did not run."
+            if restored:
+                message += " You can try again before the confirmation expires."
+            return self.send(503, {"error": message, "retryable": restored})
         except Exception as e:
             print(f"action error: {type(e).__name__}", flush=True)
-            return self.err(502, "action helper failed")
+            return self.err(502, "The action was sent, but the helper did not return a result. Check the audit log before trying again.")
 
         if not res.get("cmd") and res.get("error"):
             return self.err(400, str(res["error"]))
@@ -801,6 +831,8 @@ class Handler(BaseHTTPRequestHandler):
                 toks[cand_token] = {
                     "unit": norm_args["unit"],
                     "pids": {int(c["pid"]): bool(c.get("is_main")) for c in res["candidates"]},
+                    "start_times": {int(c["pid"]): c["start_time"] for c in res["candidates"]
+                                    if isinstance(c.get("start_time"), int)},
                     "expires_at": time.time() + CANDIDATE_TOKEN_TTL,
                 }
                 output = output + f"\ncandidate_token: {cand_token} (valid 5 min for {norm_args['unit']})"
@@ -814,7 +846,7 @@ class Handler(BaseHTTPRequestHandler):
                 except actions.Rejected:
                     pass
             if action_id == "proc_term" and rc == 0:
-                s.setdefault("proc_term_at", {})[(norm_args["unit"], norm_args["pid"])] = time.time()
+                s.setdefault("proc_term_at", {})[(norm_args["unit"], norm_args["pid"], start_time)] = time.time()
                 try:
                     followups.append(mint_proposal(
                         s, "proc_kill", norm_args,

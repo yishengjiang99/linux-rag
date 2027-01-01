@@ -28,6 +28,7 @@ async function api(path, body) {
   if (!r.ok) {
     const err = new Error(d.error || "Request failed (" + r.status + ").");
     err.status = r.status;
+    err.retryable = d.retryable === true;
     throw err;
   }
   return d;
@@ -325,6 +326,12 @@ async function runProposal(p) {
     state.messages.push(msg);
   } catch (e) {
     if (epoch !== state.epoch || chat !== (state.chat || 0)) return;
+    if (e.retryable) {
+      p.status = "retry";
+      p.resultText = e.message;
+      state.messages.push({ role: "system", text: e.message, admin: true });
+      return;
+    }
     p.status = "done";
     p.resultText = "Blocked/failed: " + e.message;
     state.messages.push({ role: "system", text: "Action failed: " + e.message, admin: true });

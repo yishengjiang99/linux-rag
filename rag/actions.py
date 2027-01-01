@@ -6,6 +6,8 @@ nonce). Every action is validated on the HTTP server and validated again inside
 the root live helper before executing with argv only (no shell), timeouts,
 output caps, redaction, and an append-only audit log.
 """
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -38,6 +40,12 @@ CERTBOT_DRY_RUN_WINDOW = 600   # 10 minutes
 PROC_TERM_WINDOW = 300         # 5 minutes
 ACTION_LOG_DEFAULT = "/var/log/linux-rag/actions.log"
 CGROUP_ROOT = "/sys/fs/cgroup"
+PROC_ROOT = "/proc"
+ACTION_KEY = (os.path.join(os.environ["CREDENTIALS_DIRECTORY"], "action.key")
+              if os.environ.get("CREDENTIALS_DIRECTORY") else "/etc/linux-rag/action.key")
+PROCESS_ACTIONS = ("proc_renice", "proc_term", "proc_kill")
+MAX_USED_NONCES = 4096
+_used_nonces = {}
 MAX_TRACE_PIDS = 8
 MAX_PROPOSALS = 3
 
@@ -49,6 +57,69 @@ _recent_proc_terms = {}  # (unit, pid) -> monotonic/epoch timestamp
 
 class Rejected(ValueError):
     pass
+
+
+class NotDelivered(RuntimeError):
+    """The request was not sent to the helper, so its nonce can be reused."""
+
+
+def process_start_time(pid):
+    """Read field 22 of /proc/<pid>/stat. The command name may contain spaces or parentheses."""
+    with open(os.path.join(PROC_ROOT, str(pid), "stat"), encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    _, sep, rest = text.rpartition(")")
+    fields = rest.split()
+    if not sep or len(fields) <= 19:
+        raise OSError("invalid process stat")
+    try:
+        return int(fields[19])
+    except ValueError:
+        raise OSError("invalid process stat") from None
+
+
+def _action_mac(action_id, args, nonce, expiry):
+    try:
+        with open(ACTION_KEY, "rb") as f:
+            key = f.read(1024).strip()
+    except OSError:
+        raise NotDelivered("action signing key is unavailable") from None
+    if len(key) < 32:
+        raise NotDelivered("action signing key is invalid")
+    payload = json.dumps(
+        {"action": action_id, "args": args, "nonce": nonce, "expiry": expiry},
+        sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")
+    return hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+
+def verify_request(req, clock=time.time):
+    """Verify the web server's signature, expiry and single-use nonce."""
+    nonce, expiry, mac = req.get("nonce"), req.get("expiry"), req.get("hmac")
+    if not isinstance(nonce, str) or not (8 <= len(nonce) <= 128):
+        raise Rejected("missing or invalid action nonce")
+    if isinstance(expiry, bool) or not isinstance(expiry, (int, float)):
+        raise Rejected("missing or invalid action expiry")
+    if not isinstance(mac, str) or not re.fullmatch(r"[0-9a-f]{64}", mac):
+        raise Rejected("missing or invalid action signature")
+    try:
+        expected = _action_mac(req.get("action_id"), req.get("args"), nonce, expiry)
+    except NotDelivered as e:
+        raise Rejected(str(e)) from None
+    except (TypeError, ValueError):
+        raise Rejected("bad request") from None
+    if not hmac.compare_digest(expected, mac):
+        raise Rejected("invalid action signature")
+    now = clock()
+    if now > expiry:
+        raise Rejected("action confirmation expired")
+    with _state_lock:
+        for k in [k for k, exp in _used_nonces.items() if now > exp]:
+            del _used_nonces[k]
+        if nonce in _used_nonces:
+            raise Rejected("action nonce already used")
+        if len(_used_nonces) >= MAX_USED_NONCES:
+            raise Rejected("too many recent actions; try again later")
+        _used_nonces[nonce] = expiry
 
 
 ACTIONS = {
@@ -341,11 +412,11 @@ def preview_argv(action_id, args):
     if action_id == "list_unit_procs":
         return ["ps", "-o", "pid,ppid,ni,pcpu,rss,comm", f"(cgroup of {args['unit']})"]
     if action_id == "proc_renice":
-        return ["renice", "-n", str(args["nice"]), "-p", str(args["pid"])]
+        return ["setpriority", "PRIO_PROCESS", str(args["pid"]), str(args["nice"])]
     if action_id == "proc_term":
-        return ["kill", "-TERM", str(args["pid"])]
+        return ["pidfd_send_signal", str(args["pid"]), "SIGTERM"]
     if action_id == "proc_kill":
-        return ["kill", "-KILL", str(args["pid"])]
+        return ["pidfd_send_signal", str(args["pid"]), "SIGKILL"]
     if action_id == "certbot_dry_run":
         return certbot_argv(True, "<nonce>")
     if action_id == "certbot_renew":
@@ -564,9 +635,11 @@ def reset_state():
     with _state_lock:
         _last_certbot_dry_run = 0.0
         _recent_proc_terms.clear()
+        _used_nonces.clear()
 
 
-def execute(action_id, args, *, session_hash="", clock=time.time, cgroup_root=CGROUP_ROOT, log_path=None):
+def execute(action_id, args, *, session_hash="", clock=time.time, cgroup_root=CGROUP_ROOT, log_path=None,
+            start_time=None):
     """Helper-side execution. Re-validates everything, runs argv, redacts, writes audit log."""
     global _last_certbot_dry_run
     args = validate_args(action_id, args, require_token=False)
@@ -654,12 +727,27 @@ def execute(action_id, args, *, session_hash="", clock=time.time, cgroup_root=CG
         main_pid, pids = unit_cgroup_pids(unit, cgroup_root=cgroup_root)
         if not pids:
             raise Rejected(f"no running PIDs found in {unit}")
+        starts = {}
+        for pid in pids:
+            try:
+                starts[pid] = process_start_time(pid)
+            except OSError:
+                pass
         argv = ["ps", "-o", "pid=,ppid=,ni=,pcpu=,rss=,comm=", "-p", ",".join(str(p) for p in pids)]
         rc, raw_text, note = run_argv(argv, timeout=5)
         cmds_run.append(display(argv))
         if note:
             notes.append(note)
-        candidates = _parse_ps_candidates(raw_text, main_pid)
+        candidates = []
+        for c in _parse_ps_candidates(raw_text, main_pid):
+            pid = c["pid"]
+            try:
+                if pid not in starts or process_start_time(pid) != starts[pid]:
+                    continue
+            except OSError:
+                continue
+            c["start_time"] = starts[pid]
+            candidates.append(c)
         header = "PID     PPID    NI  %CPU  RSS_KB  MAIN  COMM"
         body = [header]
         for c in candidates:
@@ -669,41 +757,61 @@ def execute(action_id, args, *, session_hash="", clock=time.time, cgroup_root=CG
             )
         parts.append(f"$ {display(argv)}\n" + "\n".join(body))
 
-    elif action_id == "proc_renice":
+    elif action_id in PROCESS_ACTIONS:
         unit = args["unit"]
         pid = args["pid"]
-        nice = args["nice"]
-        _, pids = unit_cgroup_pids(unit, cgroup_root=cgroup_root)
-        if pid not in pids or pid <= 1 or pid == os.getpid():
-            raise Rejected(f"pid {pid} is not inside {unit} cgroup")
-        rc, _ = step(["renice", "-n", str(nice), "-p", str(pid)], timeout=5)
+        if isinstance(start_time, bool) or not isinstance(start_time, int) or start_time < 0:
+            raise Rejected("process start time missing; run list_unit_procs again")
 
-    elif action_id == "proc_term":
-        unit = args["unit"]
-        pid = args["pid"]
-        main_pid, pids = unit_cgroup_pids(unit, cgroup_root=cgroup_root)
-        if pid not in pids or pid <= 1 or pid == os.getpid():
-            raise Rejected(f"pid {pid} is not inside {unit} cgroup")
-        if pid == main_pid:
-            raise Rejected("refusing to signal MainPID; use service_restart instead")
-        rc, _ = step(["kill", "-TERM", str(pid)], timeout=5)
-        if rc == 0:
+        def check_member():
+            main_pid, pids = unit_cgroup_pids(unit, cgroup_root=cgroup_root)
+            if pid not in pids or pid <= 1 or pid == os.getpid():
+                raise Rejected(f"pid {pid} is not inside {unit} cgroup")
+            if action_id != "proc_renice" and pid == main_pid:
+                raise Rejected("refusing to signal MainPID; use service_restart instead")
+
+        def check_start():
+            try:
+                actual = process_start_time(pid)
+            except OSError:
+                raise Rejected(f"pid {pid} is no longer running; run list_unit_procs again") from None
+            if actual != start_time:
+                raise Rejected(f"pid {pid} changed since it was listed; run list_unit_procs again")
+
+        term_key = (unit, pid, start_time)
+        if action_id == "proc_kill":
             with _state_lock:
-                _recent_proc_terms[(unit, pid)] = ran_at
+                t_term = _recent_proc_terms.get(term_key)
+            if t_term is None or ran_at - t_term > PROC_TERM_WINDOW:
+                raise Rejected("SIGKILL requires a confirmed SIGTERM for this process first")
 
-    elif action_id == "proc_kill":
-        unit = args["unit"]
-        pid = args["pid"]
-        with _state_lock:
-            t_term = _recent_proc_terms.get((unit, pid), 0.0)
-        if ran_at - t_term > PROC_TERM_WINDOW:
-            raise Rejected("SIGKILL requires a confirmed SIGTERM for this process first")
-        main_pid, pids = unit_cgroup_pids(unit, cgroup_root=cgroup_root)
-        if pid not in pids or pid <= 1 or pid == os.getpid():
-            raise Rejected(f"pid {pid} is not inside {unit} cgroup")
-        if pid == main_pid:
-            raise Rejected("refusing to signal MainPID; use service_restart instead")
-        rc, _ = step(["kill", "-KILL", str(pid)], timeout=5)
+        check_member()
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError as e:
+            raise Rejected(f"could not open pid {pid} ({type(e).__name__})") from None
+        shown = display(preview_argv(action_id, args))
+        try:
+            check_member()
+            check_start()
+            if action_id == "proc_renice":
+                check_start()
+                os.setpriority(os.PRIO_PROCESS, pid, args["nice"])
+            else:
+                sig = signal.SIGTERM if action_id == "proc_term" else signal.SIGKILL
+                signal.pidfd_send_signal(fd, sig)
+            rc = 0
+            cmds_run.append(shown)
+            parts.append(f"$ {shown}\n")
+        except OSError as e:
+            rc = 1
+            cmds_run.append(shown)
+            parts.append(f"$ {shown}\n{type(e).__name__}: process operation failed")
+        finally:
+            os.close(fd)
+        if action_id == "proc_term" and rc == 0:
+            with _state_lock:
+                _recent_proc_terms[term_key] = ran_at
 
     elif action_id == "certbot_dry_run":
         rc, _ = step(certbot_argv(True), timeout=125)
@@ -762,12 +870,17 @@ def handle_request(payload, log_path=None):
         if not isinstance(req, dict):
             raise Rejected("bad request")
         action_id = req.get("action_id")
-        args = req.get("args") or {}
+        args = req.get("args")
+        if not isinstance(args, dict):
+            raise Rejected("bad request")
         session_hash = str(req.get("session_hash") or "")[:32]
     except (ValueError, TypeError):
         return {"ok": False, "error": "bad request"}
     try:
-        return execute(action_id, args, session_hash=session_hash, log_path=log_path)
+        verify_request(req)
+        args = dict(args)
+        start_time = args.pop("start_time", None) if action_id in PROCESS_ACTIONS else None
+        return execute(action_id, args, session_hash=session_hash, log_path=log_path, start_time=start_time)
     except Rejected as e:
         return {"ok": False, "error": str(e)}
     except FileNotFoundError:
@@ -776,20 +889,26 @@ def handle_request(payload, log_path=None):
         return {"ok": False, "error": f"action failed ({type(e).__name__})"}
 
 
-def run_remote(action_id, args, session_hash="", cfg=None):
-    """Web server side: send ACTION request to root helper over Unix socket."""
-    cfg = cfg or live.settings()
-    sock_path = cfg["socket"]
+def run_remote(action_id, args, session_hash="", *, nonce=None, expiry=None):
+    """Web server side: send a signed ACTION request to root helper over Unix socket."""
+    sock_path = os.environ.get("RAG_LIVE_SOCKET", "")
     if not sock_path:
-        raise RuntimeError("live helper socket is not configured")
+        raise NotDelivered("live helper socket is not configured")
+    if not nonce or expiry is None:
+        raise NotDelivered("action confirmation is missing")
+    mac = _action_mac(action_id, args, nonce, expiry)
     payload = json.dumps(
-        {"action_id": action_id, "args": args, "session_hash": session_hash},
+        {"action_id": action_id, "args": args, "session_hash": session_hash,
+         "nonce": nonce, "expiry": expiry, "hmac": mac},
         separators=(",", ":"),
     ).encode("utf-8")
     timeout = 135 if action_id in ("certbot_dry_run", "certbot_renew") else 40
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
-        s.connect(sock_path)
+        try:
+            s.connect(sock_path)
+        except OSError:
+            raise NotDelivered("live helper is unreachable") from None
         s.sendall(b"ACTION " + payload + b"\n")
         hdr = b""
         while len(hdr) < 4:
