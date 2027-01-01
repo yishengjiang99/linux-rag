@@ -132,7 +132,7 @@ class ActionsUnitTest(unittest.TestCase):
             self.assertRegex(calls[0][5], r"^--unit=linux-rag-certbot-[0-9a-f]{16}$")
             self.assertEqual(calls[0], [
                 "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet", calls[0][5],
-                "-p", "TimeoutStartSec=120", "-p", "RuntimeMaxSec=120",
+                "-p", "TimeoutStartSec=300", "-p", "RuntimeMaxSec=300",
                 "/usr/bin/certbot", "renew", "--no-random-sleep-on-renew", "--dry-run", "--non-interactive"])
 
             t[0] += 120.0
@@ -141,7 +141,7 @@ class ActionsUnitTest(unittest.TestCase):
             self.assertRegex(calls[-1][5], r"^--unit=linux-rag-certbot-[0-9a-f]{16}$")
             self.assertEqual(calls[-1], [
                 "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet", calls[-1][5],
-                "-p", "TimeoutStartSec=120", "-p", "RuntimeMaxSec=120",
+                "-p", "TimeoutStartSec=300", "-p", "RuntimeMaxSec=300",
                 "/usr/bin/certbot", "renew", "--no-random-sleep-on-renew", "--non-interactive"])
             self.assertNotEqual(calls[0][5], calls[-1][5])
 
@@ -161,7 +161,7 @@ class ActionsUnitTest(unittest.TestCase):
         base = [
             "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
             "--unit=linux-rag-certbot-0123456789abcdef",
-            "-p", "TimeoutStartSec=120", "-p", "RuntimeMaxSec=120",
+            "-p", "TimeoutStartSec=300", "-p", "RuntimeMaxSec=300",
             "/usr/bin/certbot", "renew", "--no-random-sleep-on-renew",
         ]
         self.assertEqual(actions.certbot_argv(True, "0123456789abcdef"),
@@ -402,6 +402,24 @@ class ActionsServerTest(unittest.TestCase):
             parsed = raw
         return r.status, parsed, (ck.split(";", 1)[0] if ck else cookie)
 
+    def wait_action(self, response, cookie, ip):
+        st, d, _ = response
+        self.assertEqual(st, 202, d)
+        self.assertEqual(d["status"], "started")
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            with self.server.session_lock(self.server.get_session(cookie.split("=", 1)[1])):
+                job = self.server.get_session(cookie.split("=", 1)[1])["action_jobs"][d["job"]]
+                done = job["done"]
+            if done:
+                code, status, _ = self.req("POST", "/rag/api/action/status", {"job": d["job"]},
+                                           cookie=cookie, ip=ip)
+                self.assertEqual(code, 200, status)
+                self.assertEqual(status["status"], "done")
+                return status["code"], status["result"]
+            time.sleep(0.01)
+        self.fail("action did not finish")
+
     def login_admin(self, ip="203.0.113.55"):
         st, d, ck = self.req("POST", "/rag/api/login", {"password": "correct-horse-battery"}, ip=ip)
         self.assertEqual(st, 200, d)
@@ -560,10 +578,10 @@ class ActionsServerTest(unittest.TestCase):
                 with self.assertRaises(actions.Rejected):
                     self.server.mint_proposal(s, "certbot_renew", {})
                 p_dry = self.server.mint_proposal(s, "certbot_dry_run", {})
-            st, r_dry, _ = self.req("POST", "/rag/api/action", {"nonce": p_dry["nonce"]}, cookie=ck, ip="203.0.113.65")
+            st, r_dry = self.wait_action(self.req("POST", "/rag/api/action", {"nonce": p_dry["nonce"]}, cookie=ck, ip="203.0.113.65"), ck, "203.0.113.65")
             self.assertEqual(st, 200)
             self.assertEqual(r_dry["proposals"][0]["action_id"], "certbot_renew")
-            st, r_ren, _ = self.req("POST", "/rag/api/action", {"nonce": r_dry["proposals"][0]["nonce"]}, cookie=ck, ip="203.0.113.65")
+            st, r_ren = self.wait_action(self.req("POST", "/rag/api/action", {"nonce": r_dry["proposals"][0]["nonce"]}, cookie=ck, ip="203.0.113.65"), ck, "203.0.113.65")
             self.assertEqual(st, 200)
             self.assertEqual(r_ren["action_id"], "certbot_renew")
 

@@ -49,6 +49,10 @@ MAX_USED_NONCES = 4096
 _used_nonces = {}
 MAX_TRACE_PIDS = 8
 MAX_PROPOSALS = 3
+CERTBOT_LIMIT = 300
+CERTBOT_PROCESS_TIMEOUT = 310
+CERTBOT_SOCKET_TIMEOUT = 330
+HELPER_STARTED_MS = int(time.time() * 1000)
 
 # Helper-side state (also enforced on the HTTP server)
 _state_lock = threading.Lock()
@@ -78,7 +82,7 @@ def process_start_time(pid):
         raise OSError("invalid process stat") from None
 
 
-def _action_mac(action_id, args, nonce, expiry):
+def _action_mac(action_id, args, nonce, expiry, issued_at):
     try:
         with open(ACTION_KEY, "rb") as f:
             key = f.read(1024).strip()
@@ -87,7 +91,7 @@ def _action_mac(action_id, args, nonce, expiry):
     if len(key) < 32:
         raise NotDelivered("action signing key is invalid")
     payload = json.dumps(
-        {"action": action_id, "args": args, "nonce": nonce, "expiry": expiry},
+        {"action": action_id, "args": args, "nonce": nonce, "expiry": expiry, "issued_at": issued_at},
         sort_keys=True, separators=(",", ":"), allow_nan=False,
     ).encode("utf-8")
     return hmac.new(key, payload, hashlib.sha256).hexdigest()
@@ -96,6 +100,9 @@ def _action_mac(action_id, args, nonce, expiry):
 def verify_request(req, clock=time.time):
     """Verify the web server's signature, expiry and single-use nonce."""
     nonce, expiry, mac = req.get("nonce"), req.get("expiry"), req.get("hmac")
+    issued_at = req.get("issued_at")
+    if isinstance(issued_at, bool) or not isinstance(issued_at, int):
+        raise Rejected("missing or invalid action issue time")
     if not isinstance(nonce, str) or not (8 <= len(nonce) <= 128):
         raise Rejected("missing or invalid action nonce")
     if isinstance(expiry, bool) or not isinstance(expiry, (int, float)):
@@ -103,7 +110,7 @@ def verify_request(req, clock=time.time):
     if not isinstance(mac, str) or not re.fullmatch(r"[0-9a-f]{64}", mac):
         raise Rejected("missing or invalid action signature")
     try:
-        expected = _action_mac(req.get("action_id"), req.get("args"), nonce, expiry)
+        expected = _action_mac(req.get("action_id"), req.get("args"), nonce, expiry, issued_at)
     except NotDelivered as e:
         raise Rejected(str(e)) from None
     except (TypeError, ValueError):
@@ -113,9 +120,8 @@ def verify_request(req, clock=time.time):
     now = clock()
     if now > expiry:
         raise Rejected("action confirmation expired")
-    # The signed expiry determines the issue time. Older confirmations must not
-    # survive a helper restart, which clears the in-memory used-nonce set.
-    if expiry < live.STARTED_AT + ACTION_NONCE_TTL:
+    # Both values are wall-clock milliseconds. A restart clears used nonces.
+    if issued_at < HELPER_STARTED_MS:
         raise Rejected("action helper restarted; request a new action confirmation")
     with _state_lock:
         for k in [k for k, exp in _used_nonces.items() if now > exp]:
@@ -387,7 +393,7 @@ def certbot_argv(dry_run, nonce=None):
     argv = [
         "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
         f"--unit=linux-rag-certbot-{nonce}",
-        "-p", "TimeoutStartSec=120", "-p", "RuntimeMaxSec=120",
+        "-p", "TimeoutStartSec=300", "-p", "RuntimeMaxSec=300",
         "/usr/bin/certbot", "renew", "--no-random-sleep-on-renew",
     ]
     if dry_run:
@@ -829,7 +835,7 @@ def execute(action_id, args, *, session_hash="", clock=time.time, cgroup_root=CG
                 _recent_proc_terms[term_key] = ran_at
 
     elif action_id == "certbot_dry_run":
-        rc, _ = step(certbot_argv(True), timeout=125)
+        rc, _ = step(certbot_argv(True), timeout=CERTBOT_PROCESS_TIMEOUT)
         if rc == 0:
             dry_run_ok = True
             with _state_lock:
@@ -840,7 +846,7 @@ def execute(action_id, args, *, session_hash="", clock=time.time, cgroup_root=CG
             t_dry = _last_certbot_dry_run
         if ran_at - t_dry > CERTBOT_DRY_RUN_WINDOW:
             raise Rejected("certbot renew requires a successful certbot_dry_run within the last 10 minutes")
-        rc, _ = step(certbot_argv(False), timeout=125)
+        rc, _ = step(certbot_argv(False), timeout=CERTBOT_PROCESS_TIMEOUT)
 
     else:
         raise Rejected("unknown action")
@@ -904,20 +910,20 @@ def handle_request(payload, log_path=None):
         return {"ok": False, "error": f"action failed ({type(e).__name__})"}
 
 
-def run_remote(action_id, args, session_hash="", *, nonce=None, expiry=None):
+def run_remote(action_id, args, session_hash="", *, nonce=None, expiry=None, issued_at=None):
     """Web server side: send a signed ACTION request to root helper over Unix socket."""
     sock_path = os.environ.get("RAG_LIVE_SOCKET", "")
     if not sock_path:
         raise NotDelivered("live helper socket is not configured")
-    if not nonce or expiry is None:
+    if not nonce or expiry is None or issued_at is None:
         raise NotDelivered("action confirmation is missing")
-    mac = _action_mac(action_id, args, nonce, expiry)
+    mac = _action_mac(action_id, args, nonce, expiry, issued_at)
     payload = json.dumps(
         {"action_id": action_id, "args": args, "session_hash": session_hash,
-         "nonce": nonce, "expiry": expiry, "hmac": mac},
+         "nonce": nonce, "expiry": expiry, "issued_at": issued_at, "hmac": mac},
         separators=(",", ":"),
     ).encode("utf-8")
-    timeout = 135 if action_id in ("certbot_dry_run", "certbot_renew") else 40
+    timeout = CERTBOT_SOCKET_TIMEOUT if action_id in ("certbot_dry_run", "certbot_renew") else 40
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
         try:

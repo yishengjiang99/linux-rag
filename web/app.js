@@ -311,7 +311,36 @@ async function runProposal(p) {
   p.status = "running";
   render();
   try {
-    const d = await api("action", { nonce: p.nonce });
+    let d = await api("action", { nonce: p.nonce });
+    if (d.status === "started" && d.job) {
+      const job = d.job;
+      const deadline = Date.now() + 360000;
+      while (true) {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        if (epoch !== state.epoch || chat !== (state.chat || 0) || !state.admin) return;
+        let status;
+        try {
+          status = await api("action/status", { job });
+        } catch (e) {
+          const transient = !e.status || e.status === 429 || e.status === 502 || e.status === 504;
+          if (!transient || Date.now() >= deadline) throw e;
+          continue;
+        }
+        if (status.status === "done") {
+          if (status.code !== 200) {
+            const e = new Error(status.result.error || "Action failed.");
+            e.status = status.code;
+            e.retryable = status.result.retryable === true;
+            throw e;
+          }
+          d = status.result;
+          break;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error("Still waiting for certbot. Check the audit log before trying again.");
+        }
+      }
+    }
     if (epoch !== state.epoch || chat !== (state.chat || 0) || !state.admin) return;
     p.status = "done";
     p.resultText = "Exit " + d.exit_code + " (" + d.duration_ms + " ms)";

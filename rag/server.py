@@ -216,6 +216,7 @@ def clear_action_state(s, keep_rate=False):
     s["action_sources"] = []
     s["certbot_dry_run_at"] = 0.0
     s["proc_term_at"] = {}
+    s["action_jobs"] = {}
     if not keep_rate:
         s["action_times"] = []
 
@@ -269,6 +270,7 @@ def mint_proposal(s, action_id, args, why="", now=None):
         "title": meta["title"],
         "why": (why or meta["description"])[:240],
         "risk": meta["risk"],
+        "issued_at": int(now * 1000),
         "expires_at": expires_at,
     }
     safe_args = {k: v for k, v in norm.items() if k != "candidate_token"}
@@ -463,6 +465,117 @@ def finish_distill(s, timeout=8):
         return
 
 
+def finish_action(s, entry, nonce, action_id, norm_args, send_args,
+                  now, previous_cooldown, start_time, sid_hash, gen):
+    try:
+        res = actions.run_remote(action_id, send_args, session_hash=sid_hash,
+                                 nonce=nonce, expiry=entry["expires_at"], issued_at=entry["issued_at"])
+    except actions.NotDelivered as e:
+        # The nonce was removed above to prevent concurrent clicks. Nothing was sent.
+        with session_lock(s):
+            s["action_times"] = [t for t in s.get("action_times", []) if t != now]
+            restored = bool(s.get("admin") and gen == s["conv_gen"] and time.time() <= entry["expires_at"])
+            if restored:
+                s.setdefault("action_nonces", {})[nonce] = entry
+        if action_id in ("service_reload", "service_restart"):
+            with unit_cooldowns_lock:
+                unit = norm_args["unit"]
+                if unit_cooldowns.get(unit) == now:
+                    if previous_cooldown is None:
+                        unit_cooldowns.pop(unit, None)
+                    else:
+                        unit_cooldowns[unit] = previous_cooldown
+        message = f"{e}. The action did not run."
+        if restored:
+            message += " You can try again before the confirmation expires."
+        return (503, {"error": message, "retryable": restored})
+    except Exception as e:
+        print(f"action error: {type(e).__name__}", flush=True)
+        return (502, {"error": "The action was sent, but the helper did not return a result. Check the audit log before trying again."})
+
+    if not res.get("cmd") and res.get("error"):
+        return (400, {"error": str(res["error"])})
+
+    ran_at = res.get("ran_at") or time.time()
+    rc = res.get("exit_code", 1)
+    cmd_str = res.get("cmd", action_id)
+    output = res.get("output", "")
+    followups = []
+    cand_token = None
+
+    with session_lock(s):
+        if not s.get("admin") or gen != s["conv_gen"]:
+            return (409, {"error": "The admin session changed while the action ran."})
+        if action_id == "list_unit_procs" and isinstance(res.get("candidates"), list) and res["candidates"]:
+            cand_token = secrets.token_urlsafe(18)
+            toks = s.setdefault("candidate_tokens", {})
+            for k in [k for k, v in toks.items() if now > v["expires_at"]]:
+                del toks[k]
+            toks[cand_token] = {
+                "unit": norm_args["unit"],
+                "pids": {int(c["pid"]): bool(c.get("is_main")) for c in res["candidates"]},
+                "start_times": {int(c["pid"]): c["start_time"] for c in res["candidates"]
+                                if isinstance(c.get("start_time"), int)},
+                "expires_at": time.time() + CANDIDATE_TOKEN_TTL,
+            }
+            output = output + f"\ncandidate_token: {cand_token} (valid 5 min for {norm_args['unit']})"
+        if action_id == "certbot_dry_run" and rc == 0:
+            s["certbot_dry_run_at"] = time.time()
+            try:
+                followups.append(mint_proposal(
+                    s, "certbot_renew", {},
+                    "Dry run succeeded; confirm to run real certbot renew.",
+                ))
+            except actions.Rejected:
+                pass
+        if action_id == "proc_term" and rc == 0:
+            s.setdefault("proc_term_at", {})[(norm_args["unit"], norm_args["pid"], start_time)] = time.time()
+            try:
+                followups.append(mint_proposal(
+                    s, "proc_kill", norm_args,
+                    f"SIGTERM sent to PID {norm_args['pid']}. Confirm only if it is still running and needs SIGKILL.",
+                ))
+            except actions.Rejected:
+                pass
+
+        hit = {
+            "corpus": "action",
+            "title": f"action {action_id}",
+            "path": cmd_str,
+            "loc": "output",
+            "body": output,
+            "ran_at": ran_at,
+            "exit_code": rc,
+            "score": -1000.0,
+        }
+        srcs = s.setdefault("action_sources", [])
+        srcs.append(hit)
+        if len(srcs) > 5:
+            del srcs[:-5]
+        memory.remember(
+            s,
+            {"q": f"[confirmed action] {action_id}", "answer": f"Ran {cmd_str} (exit {rc}).", "admin": True},
+            True,
+        )
+
+    label, _ = source_label(hit)
+    out = {
+        "ok": bool(res.get("ok")),
+        "action_id": action_id,
+        "cmd": cmd_str,
+        "exit_code": rc,
+        "duration_ms": res.get("duration_ms", 0),
+        "ran_at": ran_at,
+        "output": output,
+        "source": {"n": 1, "corpus": "action", "label": label, "url": ""},
+    }
+    if cand_token:
+        out["candidate_token"] = cand_token
+    if followups:
+        out["proposals"] = followups
+    return 200, out
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "linux-rag"
     sys_version = ""
@@ -616,6 +729,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.ask(ip)
             if p == "/api/action":
                 return self.run_action(ip)
+            if p == "/api/action/status":
+                return self.action_status()
             if p == "/api/upload":
                 return self.upload(ip)
             if p == "/api/upload/clear":
@@ -784,113 +899,73 @@ class Handler(BaseHTTPRequestHandler):
             sid_hash = s.get("sid_hash", "")
             gen = s["conv_gen"]
 
-        try:
-            res = actions.run_remote(action_id, send_args, session_hash=sid_hash,
-                                     nonce=nonce, expiry=entry["expires_at"])
-        except actions.NotDelivered as e:
-            # The nonce was removed above to prevent concurrent clicks. Nothing was sent.
+        run = lambda: finish_action(s, entry, nonce, action_id, norm_args, send_args,
+                                    now, previous_cooldown, start_time, sid_hash, gen)
+        if action_id not in ("certbot_dry_run", "certbot_renew"):
+            code, body = run()
+            return self.send(code, body, extra=hdr if code in (200, 409) else None)
+
+        job_id = secrets.token_urlsafe(18)
+        job = {"gen": gen, "done": False, "code": None, "body": None}
+
+        def worker():
+            try:
+                code, body = run()
+            except Exception as e:
+                print(f"action error: {type(e).__name__}", flush=True)
+                code, body = 502, {"error": "The action did not return a result. Check the audit log before trying again."}
             with session_lock(s):
-                s["action_times"] = [t for t in s.get("action_times", []) if t != now]
-                restored = bool(s.get("admin") and gen == s["conv_gen"] and time.time() <= entry["expires_at"])
-                if restored:
-                    s.setdefault("action_nonces", {})[nonce] = entry
-            if action_id in ("service_reload", "service_restart"):
-                with unit_cooldowns_lock:
-                    unit = norm_args["unit"]
-                    if unit_cooldowns.get(unit) == now:
-                        if previous_cooldown is None:
-                            unit_cooldowns.pop(unit, None)
-                        else:
-                            unit_cooldowns[unit] = previous_cooldown
-            message = f"{e}. The action did not run."
-            if restored:
-                message += " You can try again before the confirmation expires."
-            return self.send(503, {"error": message, "retryable": restored})
-        except Exception as e:
-            print(f"action error: {type(e).__name__}", flush=True)
-            return self.err(502, "The action was sent, but the helper did not return a result. Check the audit log before trying again.")
-
-        if not res.get("cmd") and res.get("error"):
-            return self.err(400, str(res["error"]))
-
-        ran_at = res.get("ran_at") or time.time()
-        rc = res.get("exit_code", 1)
-        cmd_str = res.get("cmd", action_id)
-        output = res.get("output", "")
-        followups = []
-        cand_token = None
+                if s.get("action_jobs", {}).get(job_id) is job:
+                    job.update(done=True, code=code, body=body)
 
         with session_lock(s):
             if not s.get("admin") or gen != s["conv_gen"]:
-                return self.send(409, {"error": "The admin session changed while the action ran."}, extra=hdr)
-            if action_id == "list_unit_procs" and isinstance(res.get("candidates"), list) and res["candidates"]:
-                cand_token = secrets.token_urlsafe(18)
-                toks = s.setdefault("candidate_tokens", {})
-                for k in [k for k, v in toks.items() if now > v["expires_at"]]:
-                    del toks[k]
-                toks[cand_token] = {
-                    "unit": norm_args["unit"],
-                    "pids": {int(c["pid"]): bool(c.get("is_main")) for c in res["candidates"]},
-                    "start_times": {int(c["pid"]): c["start_time"] for c in res["candidates"]
-                                    if isinstance(c.get("start_time"), int)},
-                    "expires_at": time.time() + CANDIDATE_TOKEN_TTL,
-                }
-                output = output + f"\ncandidate_token: {cand_token} (valid 5 min for {norm_args['unit']})"
-            if action_id == "certbot_dry_run" and rc == 0:
-                s["certbot_dry_run_at"] = time.time()
+                return self.err(409, "The admin session changed before the action started.")
+            jobs = s.setdefault("action_jobs", {})
+            if any(not j["done"] for j in jobs.values()):
+                times = s.get("action_times", [])
+                if now in times:
+                    times.remove(now)
+                s.setdefault("action_nonces", {})[nonce] = entry
+                busy = True
+            else:
+                busy = False
+                while len(jobs) >= 5:
+                    jobs.pop(next(iter(jobs)))
+                jobs[job_id] = job
                 try:
-                    followups.append(mint_proposal(
-                        s, "certbot_renew", {},
-                        "Dry run succeeded; confirm to run real certbot renew.",
-                    ))
-                except actions.Rejected:
-                    pass
-            if action_id == "proc_term" and rc == 0:
-                s.setdefault("proc_term_at", {})[(norm_args["unit"], norm_args["pid"], start_time)] = time.time()
-                try:
-                    followups.append(mint_proposal(
-                        s, "proc_kill", norm_args,
-                        f"SIGTERM sent to PID {norm_args['pid']}. Confirm only if it is still running and needs SIGKILL.",
-                    ))
-                except actions.Rejected:
-                    pass
+                    threading.Thread(target=worker, daemon=True).start()
+                except RuntimeError:
+                    jobs.pop(job_id, None)
+                    s["action_nonces"][nonce] = entry
+                    if now in s.get("action_times", []):
+                        s["action_times"].remove(now)
+                    busy = True
+        if busy:
+            return self.send(503, {"error": "Could not start certbot; another certificate action may be running. Try again shortly.",
+                                   "retryable": True})
+        self.send(202, {"status": "started", "action_id": action_id, "job": job_id})
 
-            hit = {
-                "corpus": "action",
-                "title": f"action {action_id}",
-                "path": cmd_str,
-                "loc": "output",
-                "body": output,
-                "ran_at": ran_at,
-                "exit_code": rc,
-                "score": -1000.0,
-            }
-            srcs = s.setdefault("action_sources", [])
-            srcs.append(hit)
-            if len(srcs) > 5:
-                del srcs[:-5]
-            memory.remember(
-                s,
-                {"q": f"[confirmed action] {action_id}", "answer": f"Ran {cmd_str} (exit {rc}).", "admin": True},
-                True,
-            )
-
-        label, _ = source_label(hit)
-        out = {
-            "ok": bool(res.get("ok")),
-            "action_id": action_id,
-            "cmd": cmd_str,
-            "exit_code": rc,
-            "duration_ms": res.get("duration_ms", 0),
-            "ran_at": ran_at,
-            "output": output,
-            "source": {"n": 1, "corpus": "action", "label": label, "url": ""},
-        }
-        if cand_token:
-            out["candidate_token"] = cand_token
-        if followups:
-            out["proposals"] = followups
-        self.send(200, out, extra=hdr)
+    def action_status(self):
+        if not self.check_origin():
+            return self.err(403, "origin mismatch")
+        s, _ = self.session()
+        if not s:
+            return self.err(403, "admin login required")
+        d = self.body_json(4096)
+        if not isinstance(d, dict):
+            return self.err(400, "bad request")
+        with session_lock(s):
+            if not s.get("admin"):
+                return self.err(403, "admin login required")
+            job = s.get("action_jobs", {}).get(str(d.get("job", "")))
+            if not job or job["gen"] != s["conv_gen"]:
+                code, body = 404, {"error": "action status not found"}
+            elif not job["done"]:
+                code, body = 200, {"status": "running"}
+            else:
+                code, body = 200, {"status": "done", "code": job["code"], "result": job["body"]}
+        self.send(code, body)
 
     def upload(self, ip):
         if not upload_limit.allow(ip):

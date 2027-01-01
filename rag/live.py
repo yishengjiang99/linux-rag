@@ -32,7 +32,6 @@ from rag.search import search_db, upload_db
 from rag import snapshot
 
 CACHE_TTL = 30
-STARTED_AT = time.time()
 MAX_FILE_BYTES = 200_000
 MAX_TOTAL_BYTES = 2_000_000
 LIVE_K = 12
@@ -792,7 +791,7 @@ def _handle(conn):
             conn.sendall(struct.pack("!I", len(raw)) + raw)
             return
         if line.startswith(b"ACTION "):
-            conn.settimeout(120)
+            conn.settimeout(320)
             from rag import actions
             raw = json.dumps(actions.handle_request(line[7:].decode("utf-8", "replace")),
                              separators=(",", ":")).encode()
@@ -810,8 +809,10 @@ def _handle(conn):
 
 
 def serve(path):
-    global STARTED_AT
-    STARTED_AT = time.time()
+    # python -m rag.live runs this file as __main__, so keep startup state in
+    # rag.actions, which both copies of this module share.
+    from rag import actions
+    actions.HELPER_STARTED_MS = int(time.time() * 1000)
     d = os.path.dirname(path)
     if d:
         os.makedirs(d, mode=0o750, exist_ok=True)

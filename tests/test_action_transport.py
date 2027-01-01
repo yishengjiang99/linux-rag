@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import socket
+import sys
 import struct
 import subprocess
 import tempfile
@@ -16,7 +17,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from rag import actions, live
+from rag import actions
 from tests import test_actions
 
 
@@ -164,8 +165,10 @@ class ActionTransportTest(unittest.TestCase):
         self.assertEqual(req["args"], {"unit": "nginx.service"})
         self.assertEqual(req["nonce"], nonce)
         self.assertEqual(req["expiry"], entry["expires_at"])
+        self.assertIsInstance(req["issued_at"], int)
+        self.assertEqual(req["issued_at"], entry["issued_at"])
         signed = json.dumps({"action": req["action_id"], "args": req["args"],
-                             "nonce": nonce, "expiry": req["expiry"]},
+                             "nonce": nonce, "expiry": req["expiry"], "issued_at": req["issued_at"]},
                             sort_keys=True, separators=(",", ":")).encode()
         self.assertEqual(req["hmac"], hmac.new(self.key, signed, hashlib.sha256).hexdigest())
         self.assertNotIn(nonce, self.s["action_nonces"])
@@ -178,7 +181,7 @@ class ActionTransportTest(unittest.TestCase):
     def test_direct_run_remote_uses_environment_socket(self):
         self.start_helper()
         r = actions.run_remote("service_reload", {"unit": "nginx.service"},
-                               nonce="direct-nonce-1", expiry=time.time() + 300)
+                               nonce="direct-nonce-1", expiry=time.time() + 300, issued_at=int(time.time() * 1000))
         self.assertTrue(r["ok"], r)
         self.assertEqual(len(self.requests), 1)
 
@@ -203,11 +206,13 @@ class ActionTransportTest(unittest.TestCase):
         self.assertEqual(self.requests, [])
         self.assertEqual(self.post(nonce)[0], 200)
 
-    def signed(self, action="service_reload", args=None, nonce="signed-nonce-1", expiry=None):
+    def signed(self, action="service_reload", args=None, nonce="signed-nonce-1", expiry=None, issued_at=None):
         args = {"unit": "nginx.service"} if args is None else args
         expiry = time.time() + 300 if expiry is None else expiry
+        issued_at = int(time.time() * 1000) if issued_at is None else issued_at
         return {"action_id": action, "args": args, "nonce": nonce, "expiry": expiry,
-                "hmac": actions._action_mac(action, args, nonce, expiry)}
+                "issued_at": issued_at,
+                "hmac": actions._action_mac(action, args, nonce, expiry, issued_at)}
 
     def test_helper_rejects_unsigned_tampered_expired_and_replayed_requests(self):
         good = self.signed()
@@ -217,6 +222,7 @@ class ActionTransportTest(unittest.TestCase):
             ("args", {"unit": "linux-rag.service"}),
             ("nonce", "another-nonce"),
             ("expiry", good["expiry"] + 1),
+            ("issued_at", good["issued_at"] + 1),
             ("hmac", "0" * 64),
             ("hmac", "\u00e9" * 64),
             ("expiry", float("inf")),
@@ -236,7 +242,7 @@ class ActionTransportTest(unittest.TestCase):
 
     def test_helper_nonce_store_is_bounded_and_prunes_expired(self):
         now = time.time()
-        self.stack.enter_context(patch.object(live, "STARTED_AT", now - 300))
+        self.stack.enter_context(patch.object(actions, "HELPER_STARTED_MS", int((now - 300) * 1000)))
         with patch.object(actions, "MAX_USED_NONCES", 1):
             first = self.signed(nonce="first-nonce", expiry=now + 10)
             second = self.signed(nonce="second-nonce", expiry=now + 30)
@@ -253,8 +259,10 @@ class ActionTransportTest(unittest.TestCase):
         pending = self.mint("service_restart", {"unit": "nginx.service"})
 
         # A restarted helper has no memory of previously used nonces.
-        restarted = time.time()
-        with patch.object(live, "STARTED_AT", restarted), patch.dict(actions._used_nonces, clear=True):
+        restarted = self.s["action_nonces"][pending]["issued_at"] + 1
+        while int(time.time() * 1000) < restarted:
+            time.sleep(0.001)
+        with patch.object(actions, "HELPER_STARTED_MS", restarted), patch.dict(actions._used_nonces, clear=True):
             res = actions.handle_request(json.dumps(used))
             self.assertFalse(res["ok"])
             self.assertIn("helper restarted", res["error"])
@@ -271,6 +279,125 @@ class ActionTransportTest(unittest.TestCase):
             st, d = self.post(fresh)
             self.assertEqual(st, 200, d)
             self.assertEqual(len(self.calls), 4)
+
+    def test_issue_time_relative_to_helper_start(self):
+        start = 1_800_000_000_500
+        with patch.object(actions, "HELPER_STARTED_MS", start):
+            clock = lambda: start / 1000 + 18
+            for i, offset in enumerate((0, 1, 499, 999)):
+                issued = start + offset
+                req = self.signed(nonce=f"after-start-{i}", issued_at=issued, expiry=issued / 1000 + 300)
+                actions.verify_request(req, clock=clock)
+            for i, offset in enumerate((-1, -1000, -10000)):
+                issued = start + offset
+                req = self.signed(nonce=f"before-start-{i}", issued_at=issued, expiry=issued / 1000 + 300)
+                with self.assertRaisesRegex(actions.Rejected, "helper restarted"):
+                    actions.verify_request(req, clock=clock)
+
+    def test_helper_module_entry_point_accepts_first_action(self):
+        code = '''
+import builtins, runpy, sys
+real_import = builtins.__import__
+def tracking_import(name, globals=None, locals=None, fromlist=(), level=0):
+    module = real_import(name, globals, locals, fromlist, level)
+    if "rag.actions" in sys.modules:
+        sys.modules["rag.actions"].run_argv = lambda *a, **kw: (0, "ok", "")
+    return module
+builtins.__import__ = tracking_import
+sys.argv = ["rag.live", "--serve", sys.argv[1]]
+runpy.run_module("rag.live", run_name="__main__")
+'''
+        env = dict(os.environ, CREDENTIALS_DIRECTORY=self.root)
+        p = subprocess.Popen([sys.executable, "-c", code, self.sock_path],
+                             cwd=Path(__file__).resolve().parent.parent, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            self.assertIn("linux-rag live helper", p.stdout.readline())
+            for i in range(2):
+                now = time.time()
+                result = actions.run_remote("service_reload", {"unit": "nginx.service"},
+                                            nonce=f"entry-point-{i}", expiry=now + 300,
+                                            issued_at=int(now * 1000))
+                self.assertTrue(result["ok"], result)
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
+            p.stdout.close()
+
+    def test_certbot_returns_immediately_and_polls_private_result(self):
+        release = threading.Event()
+        entered = threading.Event()
+        calls = []
+
+        def run(argv, timeout=15, max_bytes=65536):
+            calls.append((argv, timeout))
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("test did not release certbot")
+            return 0, "simulated success", ""
+
+        self.start_helper()
+        with patch.object(actions, "run_argv", side_effect=run):
+            try:
+                nonce = self.mint("certbot_dry_run", {})
+                response = self.http.req("POST", "/rag/api/action", {"nonce": nonce},
+                                         cookie=self.ck, ip=self.ip)
+                st, initial, _ = response
+                self.assertEqual(st, 202, initial)
+                self.assertEqual(initial["status"], "started")
+                self.assertTrue(entered.wait(2))
+                job = initial["job"]
+
+                st, status, _ = self.http.req("POST", "/rag/api/action/status", {"job": job},
+                                              cookie=self.ck, ip=self.ip)
+                self.assertEqual((st, status), (200, {"status": "running"}))
+                self.assertEqual(self.http.req("POST", "/rag/api/action/status", {"job": job},
+                                               ip=self.ip)[0], 403)
+                other = self.http.login_admin(ip="198.51.100.240")
+                self.assertEqual(self.http.req("POST", "/rag/api/action/status", {"job": job},
+                                               cookie=other, ip=self.ip)[0], 404)
+                self.assertEqual(self.post(nonce)[0], 400)
+
+                duplicate = self.mint("certbot_dry_run", {})
+                st, blocked = self.post(duplicate)
+                self.assertEqual(st, 503, blocked)
+                self.assertTrue(blocked["retryable"])
+            finally:
+                release.set()
+            st, dry = self.http.wait_action(response, self.ck, self.ip)
+            self.assertEqual(st, 200, dry)
+            self.assertEqual(dry["proposals"][0]["action_id"], "certbot_renew")
+            self.assertEqual(self.s["action_sources"][-1]["corpus"], "action")
+
+            response = self.http.req("POST", "/rag/api/action",
+                                     {"nonce": dry["proposals"][0]["nonce"]},
+                                     cookie=self.ck, ip=self.ip)
+            st, renew = self.http.wait_action(response, self.ck, self.ip)
+            self.assertEqual(st, 200, renew)
+            self.assertEqual(renew["action_id"], "certbot_renew")
+
+        self.assertEqual(len(calls), 2)
+        for argv, timeout in calls:
+            self.assertIn("RuntimeMaxSec=300", argv)
+            self.assertIn("TimeoutStartSec=300", argv)
+            self.assertGreater(timeout, 300)
+        self.assertGreater(actions.CERTBOT_SOCKET_TIMEOUT, actions.CERTBOT_PROCESS_TIMEOUT)
+
+    def test_async_certbot_unreachable_helper_allows_retry(self):
+        nonce = self.mint("certbot_dry_run", {})
+        response = self.http.req("POST", "/rag/api/action", {"nonce": nonce},
+                                 cookie=self.ck, ip=self.ip)
+        st, d = self.http.wait_action(response, self.ck, self.ip)
+        self.assertEqual(st, 503, d)
+        self.assertTrue(d["retryable"])
+        self.assertIn(nonce, self.s["action_nonces"])
+
+        self.start_helper()
+        response = self.http.req("POST", "/rag/api/action", {"nonce": nonce},
+                                 cookie=self.ck, ip=self.ip)
+        with patch.object(actions, "run_argv", return_value=(0, "ok", "")):
+            st, d = self.http.wait_action(response, self.ck, self.ip)
+        self.assertEqual(st, 200, d)
 
     def test_process_identity_is_signed_and_checked_over_socket(self):
         self.start_helper()
