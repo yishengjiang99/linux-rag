@@ -589,8 +589,17 @@ $("theme").onclick = () => {
 };
 window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", updateThemeButton);
 
+// Kernel Lens offers a draft for the selected experiment. Never auto-submit it.
+const lensDrafts = new Map([
+  ["#lens-mem", "How does Linux handle the first write to a private anonymous mmap? Explain mincore and MADV_DONTNEED."],
+  ["#lens-pipe", "Why can epoll_wait return no new EPOLLET event when a pipe still contains unread bytes?"],
+  ["#lens-sched", "How does sched_setaffinity affect two runnable threads on one CPU? What does /proc/pid/schedstat measure?"],
+  ["#lens-file", "How do dup and open affect file offsets, and why does read still work after unlink?"],
+  ["#lens-tcp", "Why can a TCP server send a reply after its peer calls shutdown with SHUT_WR?"],
+]);
 load();
 render();
+if (lensDrafts.has(location.hash)) $("q").value = lensDrafts.get(location.hash);
 grow();
 updateThemeButton();
 initialStatus = refresh();

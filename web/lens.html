@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>Kernel Lens · Linux RAG</title>
+    <link rel="stylesheet" href="lens.css" />
+  </head>
+  <body>
+    <header>
+      <div>
+        <div class="titleblock">
+          <div class="idmark">
+            <svg viewBox="0 0 32 32" width="27" height="27" aria-hidden="true">
+              <path d="m4 11 12-6 12 6-12 6z" fill="currentColor" />
+              <path
+                d="m4 16 12 6 12-6M4 21l12 6 12-6"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.5"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </div>
+          <h1>Kernel Lens</h1>
+          <a class="brand" href="./">Linux RAG</a>
+        </div>
+        <div class="row">
+          <span id="runtime" class="mono runtime"></span
+          ><span class="pill" id="status" role="status">Connecting</span
+          ><button id="switchMode" hidden>Replay</button>
+        </div>
+      </div>
+    </header>
+    <main>
+      <nav aria-label="Kernel experiments" id="nav"></nav>
+      <div class="deck">
+        <div class="scene">
+          <section class="display" aria-label="Experiment">
+            <div class="between">
+              <h2 id="title">Virtual memory</h2>
+              <span id="mode" class="kicker"></span>
+            </div>
+            <div id="stage" class="stage"></div>
+            <div id="legend" class="legend"></div>
+          </section>
+          <aside class="inspector">
+            <div class="between">
+              <span class="kicker">Operation</span><span id="sample" class="mono small"></span>
+            </div>
+            <code id="operation">Reading samples…</code>
+            <p id="why"></p>
+            <div id="facts" class="facts"></div>
+            <div class="sourcelinks" id="sources"></div>
+            <a id="kernelRef" class="kernel-ref" target="_blank" rel="noreferrer"></a>
+            <a id="ask" class="ask" href="./">Ask Linux RAG</a>
+          </aside>
+        </div>
+        <div class="timeline">
+          <div class="controls">
+            <button class="control" id="prev" aria-label="Previous sample"></button
+            ><button id="play" aria-label="Pause"></button
+            ><button class="control" id="next" aria-label="Next sample"></button>
+          </div>
+          <div id="seekbar">
+            <div id="ticks" class="ticks" aria-hidden="true"></div>
+            <input type="range" id="seek" min="0" max="0" value="0" aria-label="Select a sample" />
+          </div>
+          <time id="clock">0.0 s</time><button id="follow" hidden>Go live</button>
+        </div>
+      </div>
+      <div class="section-title">
+        <h3>Lab activity</h3>
+        <small>Only the five lab workloads</small>
+      </div>
+      <section class="metrics" id="metrics" aria-label="Lab activity"></section>
+      <div class="under">
+        <section class="notes">
+          <h3 id="trytitle">Explore</h3>
+          <p id="try"></p>
+          <button id="example">Pause at example</button><code id="timelineNote"></code>
+        </section>
+        <section class="notes">
+          <h3>About these measurements</h3>
+          <p id="method"></p>
+          <a href="https://github.com/yishengjiang99/linux-rag" rel="noreferrer" target="_blank"
+            >Linux RAG on GitHub</a
+          >
+        </section>
+      </div>
+    </main>
+    <script src="lens.js"></script>
+  </body>
+</html>

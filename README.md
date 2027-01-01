@@ -4,6 +4,29 @@ Linux RAG answers questions about Linux syscalls, kernel internals, man pages, a
 
 Search uses SQLite FTS5 and BM25. Grok writes the answers. The server uses only the Python standard library, and the frontend is plain HTML, CSS, and JavaScript.
 
+## Kernel Lens
+
+Run `python3 -m rag.server` and open [Kernel Lens](http://127.0.0.1:8795/rag/lens) or use the link on the chat page. The lab works without an API key, a search index, or an admin login. It runs on the Linux server and sends measurements to the browser.
+
+Start with **Pipes & epoll** and select **View a recorded example**. After a partial read the pipe still contains 1,024 bytes. The level-triggered observer reports one event and the edge-triggered observer reports none. Step forward twice to see what happens when the writer adds one byte.
+
+| View | Experiment | What the display measures |
+|---|---|---|
+| Memory | Write, rewrite, and discard pages of a private anonymous mapping | Residency from `mincore` and changes in the sampler thread’s minor faults |
+| CPU scheduler | Run short checksum workloads alone, on one logical CPU, and on separate CPUs when available | Work completion times, thread CPU clocks, and run queue wait from the worker’s own `schedstat` where available |
+| Pipes & epoll | Watch one nonblocking pipe through two epoll instances | Unread bytes from `FIONREAD` and events returned by each zero-timeout poll |
+| Files | Duplicate a descriptor, open the same file again, seek, and unlink it | File offsets, link count and reads through the remaining descriptors |
+| TCP sockets | Exchange data over loopback, peek, half-close, then reply | Socket states from `TCP_INFO` and bytes waiting in each receive queue |
+
+Pause and scrub the last 96 samples or switch to the 25-sample replay. The experiments advance independently. The source links point to Linux 6.12 for stable line references. The running kernel can differ. The marks on a CPU lane show completed work. Gaps can have several causes and do not identify individual scheduler switches. **Ask Linux RAG** opens an editable example question for the current view. Only pressing Send submits a question.
+
+### How the lab runs
+
+- On Linux, `GET /rag/api/lens` streams server-sent events from a single unprivileged sampler, roughly one frame every 650 ms. The same route works without the `/rag` prefix. Up to 24 readers share the sampler per server process. A slow reader skips stale frames. The sampler releases the temporary file, sockets, pipe and mapping after its last reader disconnects.
+- The public stream is limited to the lab’s own operations. It takes no paths, commands, process IDs or workload parameters. It uses a private temporary directory and loopback sockets, and exposes relative CPU labels. It does not use the root helper, production indexes, host counters, admin session or model API.
+- The browser falls back to [a recorded run](samples/lens.json) if live mode is disabled, unsupported, busy or stalled. The header distinguishes live and recorded data. Preserve streaming at the reverse proxy. The response sends `X-Accel-Buffering: no`.
+- Set `RAG_LENS_LIVE=0` on the web server to serve only the replay. To refresh the recording, run `python3 -m rag.lens > /tmp/lens.json` on Linux with two available CPUs, inspect the result and copy it to `samples/lens.json` before running tests.
+
 ## Example questions
 
 ### Public
@@ -158,7 +181,7 @@ The first question makes one model call. A follow-up normally adds at most two s
 
 ## Run locally
 
-Requires Python 3 with SQLite FTS5, Git, and an xAI API key.
+The chat setup requires Python 3 with SQLite FTS5, Git, and an xAI API key. For the visual experiments alone, follow [Kernel Lens](#kernel-lens).
 
 ```sh
 scripts/build_index.sh
@@ -188,6 +211,7 @@ The server reads environment variables directly. It does not load [sample.env](s
 | `RAG_HOST`, `RAG_PORT` | Loopback address, `8795` | Web server address and port. |
 | `RAG_DATA` | `./data` | Directory containing the indexes. |
 | `RAG_LIVE_SOCKET` | None | Unix socket of the live helper. |
+| `RAG_LENS_LIVE` | `1` on Linux | Set to `0` for replay only. |
 | `RAG_MODEL`, `RAG_MAX_TOKENS` | See limits above | Model and answer length. |
 | `RAG_PER_IP_DAILY`, `RAG_GLOBAL_DAILY`, `RAG_REQ_PER_MIN` | See limits above | Usage limits. |
 
@@ -201,7 +225,7 @@ Live and command settings include `RAG_LIVE_CACHE_TTL`, file and log limits, `RA
 python3 -m unittest discover -s tests -t .
 ```
 
-The tests use Python's `unittest` and mock the Grok API. They cover indexing, retrieval, command validation, live reads, redaction, rate limits, the HTTP server, and conversation memory.
+The tests use Python's `unittest` and mock the Grok API. They cover indexing, retrieval, command validation, live reads, redaction, rate limits, the HTTP server, conversation memory, and Kernel Lens experiments, streaming and replay.
 
 ## Deploy
 
