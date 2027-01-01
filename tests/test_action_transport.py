@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from rag import actions
+from rag import actions, live
 from tests import test_actions
 
 
@@ -178,7 +178,7 @@ class ActionTransportTest(unittest.TestCase):
     def test_direct_run_remote_uses_environment_socket(self):
         self.start_helper()
         r = actions.run_remote("service_reload", {"unit": "nginx.service"},
-                               nonce="direct-nonce-1", expiry=time.time() + 60)
+                               nonce="direct-nonce-1", expiry=time.time() + 300)
         self.assertTrue(r["ok"], r)
         self.assertEqual(len(self.requests), 1)
 
@@ -205,7 +205,7 @@ class ActionTransportTest(unittest.TestCase):
 
     def signed(self, action="service_reload", args=None, nonce="signed-nonce-1", expiry=None):
         args = {"unit": "nginx.service"} if args is None else args
-        expiry = time.time() + 60 if expiry is None else expiry
+        expiry = time.time() + 300 if expiry is None else expiry
         return {"action_id": action, "args": args, "nonce": nonce, "expiry": expiry,
                 "hmac": actions._action_mac(action, args, nonce, expiry)}
 
@@ -236,6 +236,7 @@ class ActionTransportTest(unittest.TestCase):
 
     def test_helper_nonce_store_is_bounded_and_prunes_expired(self):
         now = time.time()
+        self.stack.enter_context(patch.object(live, "STARTED_AT", now - 300))
         with patch.object(actions, "MAX_USED_NONCES", 1):
             first = self.signed(nonce="first-nonce", expiry=now + 10)
             second = self.signed(nonce="second-nonce", expiry=now + 30)
@@ -243,6 +244,33 @@ class ActionTransportTest(unittest.TestCase):
             with self.assertRaisesRegex(actions.Rejected, "too many"):
                 actions.verify_request(second, clock=lambda: now)
             actions.verify_request(second, clock=lambda: now + 11)
+
+    def test_helper_restart_rejects_previously_issued_nonces(self):
+        self.start_helper()
+        nonce = self.mint("service_reload", {"unit": "nginx.service"})
+        self.assertEqual(self.post(nonce)[0], 200)
+        used = self.requests[-1]
+        pending = self.mint("service_restart", {"unit": "nginx.service"})
+
+        # A restarted helper has no memory of previously used nonces.
+        restarted = time.time()
+        with patch.object(live, "STARTED_AT", restarted), patch.dict(actions._used_nonces, clear=True):
+            res = actions.handle_request(json.dumps(used))
+            self.assertFalse(res["ok"])
+            self.assertIn("helper restarted", res["error"])
+            with self.server.unit_cooldowns_lock:
+                self.server.unit_cooldowns.clear()
+            st, d = self.post(pending)
+            self.assertEqual(st, 400, d)
+            self.assertIn("helper restarted", d["error"])
+            self.assertEqual(len(self.calls), 2)
+
+            fresh = self.mint("service_reload", {"unit": "nginx.service"})
+            with self.server.unit_cooldowns_lock:
+                self.server.unit_cooldowns.clear()
+            st, d = self.post(fresh)
+            self.assertEqual(st, 200, d)
+            self.assertEqual(len(self.calls), 4)
 
     def test_process_identity_is_signed_and_checked_over_socket(self):
         self.start_helper()

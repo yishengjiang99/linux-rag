@@ -37,6 +37,7 @@ ACTION_MAX_BYTES = 65536
 ACTION_DEFAULT_TIMEOUT = 15
 TRACE_MAX_SECONDS = 10
 CERTBOT_DRY_RUN_WINDOW = 600   # 10 minutes
+ACTION_NONCE_TTL = 300
 PROC_TERM_WINDOW = 300         # 5 minutes
 ACTION_LOG_DEFAULT = "/var/log/linux-rag/actions.log"
 CGROUP_ROOT = "/sys/fs/cgroup"
@@ -112,6 +113,10 @@ def verify_request(req, clock=time.time):
     now = clock()
     if now > expiry:
         raise Rejected("action confirmation expired")
+    # The signed expiry determines the issue time. Older confirmations must not
+    # survive a helper restart, which clears the in-memory used-nonce set.
+    if expiry < live.STARTED_AT + ACTION_NONCE_TTL:
+        raise Rejected("action helper restarted; request a new action confirmation")
     with _state_lock:
         for k in [k for k, exp in _used_nonces.items() if now > exp]:
             del _used_nonces[k]
@@ -383,7 +388,7 @@ def certbot_argv(dry_run, nonce=None):
         "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
         f"--unit=linux-rag-certbot-{nonce}",
         "-p", "TimeoutStartSec=120", "-p", "RuntimeMaxSec=120",
-        "/usr/bin/certbot", "renew",
+        "/usr/bin/certbot", "renew", "--no-random-sleep-on-renew",
     ]
     if dry_run:
         argv.append("--dry-run")
@@ -567,7 +572,7 @@ def audit_log_path():
     return os.environ.get("RAG_ACTION_LOG") or ACTION_LOG_DEFAULT
 
 
-def write_audit(session_hash, action_id, args, exit_code, duration_ms, ran_at=None, log_path=None):
+def write_audit(session_hash, action_id, args, exit_code, duration_ms, ran_at=None, log_path=None, warning=None):
     """Append one JSON audit line to /var/log/linux-rag/actions.log (0640)."""
     path = log_path or audit_log_path()
     ts = datetime.fromtimestamp(ran_at if ran_at is not None else time.time(), tz=timezone.utc)
@@ -580,6 +585,8 @@ def write_audit(session_hash, action_id, args, exit_code, duration_ms, ran_at=No
         "exit_code": int(exit_code),
         "duration_ms": int(duration_ms),
     }
+    if warning:
+        entry["warning"] = warning
     line = (json.dumps(entry, separators=(",", ":")) + "\n").encode("utf-8")
     d = os.path.dirname(path)
     if d:
@@ -622,9 +629,10 @@ def read_audit_log(window_seconds=86400, max_lines=100, clock=time.time, log_pat
     lines = []
     for r in rows[-max_lines:]:
         args_str = json.dumps(r.get("args", {}), separators=(",", ":"))
+        warning = f" warning={r['warning']}" if r.get("warning") else ""
         lines.append(
             f"{r['time']} session={r.get('session_hash', '')} action={r.get('action', '')} "
-            f"args={args_str} exit={r.get('exit_code')} duration_ms={r.get('duration_ms')}"
+            f"args={args_str} exit={r.get('exit_code')} duration_ms={r.get('duration_ms')}{warning}"
         )
     return redact("\n".join(lines))
 
@@ -651,6 +659,7 @@ def execute(action_id, args, *, session_hash="", clock=time.time, cgroup_root=CG
     candidates = None
     dry_run_ok = False
     audited = False
+    audit_warning = None
     rc = 0
 
     def step(argv, timeout=ACTION_DEFAULT_TIMEOUT):
@@ -797,12 +806,18 @@ def execute(action_id, args, *, session_hash="", clock=time.time, cgroup_root=CG
             if action_id == "proc_renice":
                 check_start()
                 os.setpriority(os.PRIO_PROCESS, pid, args["nice"])
+                try:
+                    check_start()
+                except Rejected:
+                    audit_warning = f"pid {pid} changed or exited during renice; priority change may have affected another process"
             else:
                 sig = signal.SIGTERM if action_id == "proc_term" else signal.SIGKILL
                 signal.pidfd_send_signal(fd, sig)
-            rc = 0
+            rc = 1 if audit_warning else 0
             cmds_run.append(shown)
             parts.append(f"$ {shown}\n")
+            if audit_warning:
+                notes.append(audit_warning)
         except OSError as e:
             rc = 1
             cmds_run.append(shown)
@@ -842,7 +857,7 @@ def execute(action_id, args, *, session_hash="", clock=time.time, cgroup_root=CG
 
     if not audited:
         try:
-            write_audit(session_hash, action_id, args, rc, duration_ms, ran_at=ran_at, log_path=log_path)
+            write_audit(session_hash, action_id, args, rc, duration_ms, ran_at=ran_at, log_path=log_path, warning=audit_warning)
         except OSError as e:
             notes.append(f"audit log write failed: {type(e).__name__}")
 

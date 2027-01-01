@@ -32,6 +32,7 @@ from rag.search import search_db, upload_db
 from rag import snapshot
 
 CACHE_TTL = 30
+STARTED_AT = time.time()
 MAX_FILE_BYTES = 200_000
 MAX_TOTAL_BYTES = 2_000_000
 LIVE_K = 12
@@ -809,6 +810,8 @@ def _handle(conn):
 
 
 def serve(path):
+    global STARTED_AT
+    STARTED_AT = time.time()
     d = os.path.dirname(path)
     if d:
         os.makedirs(d, mode=0o750, exist_ok=True)

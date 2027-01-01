@@ -133,7 +133,7 @@ class ActionsUnitTest(unittest.TestCase):
             self.assertEqual(calls[0], [
                 "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet", calls[0][5],
                 "-p", "TimeoutStartSec=120", "-p", "RuntimeMaxSec=120",
-                "/usr/bin/certbot", "renew", "--dry-run", "--non-interactive"])
+                "/usr/bin/certbot", "renew", "--no-random-sleep-on-renew", "--dry-run", "--non-interactive"])
 
             t[0] += 120.0
             r_real = actions.execute("certbot_renew", {}, clock=lambda: t[0], log_path=self.log_path)
@@ -142,12 +142,32 @@ class ActionsUnitTest(unittest.TestCase):
             self.assertEqual(calls[-1], [
                 "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet", calls[-1][5],
                 "-p", "TimeoutStartSec=120", "-p", "RuntimeMaxSec=120",
-                "/usr/bin/certbot", "renew", "--non-interactive"])
+                "/usr/bin/certbot", "renew", "--no-random-sleep-on-renew", "--non-interactive"])
             self.assertNotEqual(calls[0][5], calls[-1][5])
 
             t[0] += 700.0  # > 10 minutes
             with self.assertRaises(actions.Rejected):
                 actions.execute("certbot_renew", {}, clock=lambda: t[0], log_path=self.log_path)
+
+    def test_web_service_loads_action_key_as_credential(self):
+        root = Path(__file__).resolve().parent.parent
+        for name in ("linux-rag.service", "linux-rag-live.service"):
+            lines = (root / "deploy" / name).read_text().splitlines()
+            self.assertIn("LoadCredential=action.key:/etc/linux-rag/action.key", lines)
+        web = (root / "deploy" / "linux-rag.service").read_text().splitlines()
+        self.assertIn("User=linux-rag", web)
+
+    def test_certbot_exact_arguments(self):
+        base = [
+            "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+            "--unit=linux-rag-certbot-0123456789abcdef",
+            "-p", "TimeoutStartSec=120", "-p", "RuntimeMaxSec=120",
+            "/usr/bin/certbot", "renew", "--no-random-sleep-on-renew",
+        ]
+        self.assertEqual(actions.certbot_argv(True, "0123456789abcdef"),
+                         base + ["--dry-run", "--non-interactive"])
+        self.assertEqual(actions.certbot_argv(False, "0123456789abcdef"),
+                         base + ["--non-interactive"])
 
     def test_failed_certbot_transient_unit_does_not_allow_renew(self):
         with patch.object(actions, "run_argv", return_value=(1, "renewal failed", "")) as run:
@@ -265,8 +285,19 @@ class ActionsUnitTest(unittest.TestCase):
                     actions.execute("proc_renice", dict(base, nice=10), start_time=5001, **kw)
             self.setpriority.assert_not_called()
 
+            for after in (9000, OSError("gone")):
+                with patch.object(actions, "process_start_time", side_effect=[5001, 5001, after]):
+                    r = actions.execute("proc_renice", dict(base, nice=10), start_time=5001, **kw)
+                self.assertFalse(r["ok"])
+                self.assertIn("during renice", r["output"])
+                rec = json.loads(Path(self.log_path).read_text().splitlines()[-1])
+                self.assertIn("during renice", rec["warning"])
+                self.assertIn("during renice", actions.read_audit_log(log_path=self.log_path))
+            self.setpriority.reset_mock()
+
             r = actions.execute("proc_renice", dict(base, nice=10), start_time=5001, **kw)
             self.assertTrue(r["ok"])
+            self.assertNotIn("warning", json.loads(Path(self.log_path).read_text().splitlines()[-1]))
             self.setpriority.assert_called_once_with(os.PRIO_PROCESS, 4001, 10)
             self.assertEqual(self.pidfd_open.call_count, len(self.closed))
 
