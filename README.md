@@ -1,110 +1,223 @@
 # Linux RAG
 
-Ask questions about Linux and get answers that cite the man page, kernel doc or source lines they came from. Live at https://grepawk.com/rag.
+Linux RAG answers questions about Linux syscalls, kernel internals, man pages, and server behavior. Answers cite the sources they used. Try it at [https://grepawk.com/rag/](https://grepawk.com/rag/).
 
-- **Retrieval:** SQLite FTS5 with BM25. No embeddings, no vector DB, nothing to pay for except the model call.
-- **Answers:** Grok (`grok-4.20-0309-non-reasoning`) via the xAI API, given only the retrieved chunks.
-- **Stack:** Python 3.10+ standard library only (`http.server`, `sqlite3`, `urllib`). No dependencies.
+Search uses SQLite FTS5 and BM25. Grok writes the answers. The server uses only the Python standard library, and the frontend is plain HTML, CSS, and JavaScript.
 
-## What it's good for
+## Example questions
 
-- **Which syscall does X?** "Which syscall creates a pipe with flags?" gives `pipe2`, its x86_64 number from `syscall_64.tbl`, and `do_pipe2` in `fs/pipe.c`.
-- **What does this flag do?** `EPOLLEXCLUSIVE`, `MAP_POPULATE`, `O_TMPFILE`, `SO_REUSEPORT`, `MSG_ZEROCOPY`.
-- **Explain a kernel panic:** upload the oops text and ask "explain this panic". It pulls the matching mm/fault code and the docs on taint flags and KASAN.
-- **Why is nginx returning 502 right now?** (admin) Live nginx access/error tails, a status-code / top-5xx-path / upstream-error summary, nginx configs, and the nginx journal.
-- **Is MySQL slow right now? Any long-running queries?** (admin) Live, read-only MySQL: selected global status (including approx. QPS and slow queries), processlist with query values redacted, InnoDB status summary, and table sizes.
-- **What are the top 5xx paths in the last hour?** (admin) Live nginx access summary (status counts and top 5xx paths) plus the access-log tail.
-- **Is the disk or memory close to full?** (admin) Live health: memory from /proc/meminfo, `df -h` and inode use.
-- **Which services failed or got OOM-killed recently?** (admin) Live health (failed units, recent OOM kills) and journal warnings.
-- **When do the TLS certs expire?** (admin) A `cmd` source runs `openssl x509 -noout -enddate -subject` on each Let's Encrypt cert and cites the dates.
-- **Any errors in the finalcut logs in the last hour?** (admin) Live journal for the finalcut unit (and last-hour warnings).
-- **What failed on the server last night?** (admin) Live and hourly journal warnings, failed units and the kernel log.
-- **Where in the kernel does X happen?** "Where does execve copy argv?", "How does the OOM killer pick a victim?"
-- **What does this /proc or /sys field mean?** "What does Dirty in /proc/meminfo mean?", "How do I read /proc/pressure/memory?", "What does vm.swappiness do?" Each answer puts a real sample of the file next to the proc(5) page or kernel doc section that explains it.
-- **What is this server actually set to?** (admin) "Is THP enabled on prod?", "What's net.core.somaxconn here?", "Which sysctl.d files override defaults?" These are answered from a live, redacted read of the server's own /proc, /sys and /etc at ask time (hourly index as fallback).
-- **Read your own config or log:** upload a systemd unit or nginx conf and ask what it does or why it breaks.
+### Public
 
-## Command sources (admin only)
+- Which syscall creates a pipe with flags? Which syscall replaces the current process with a new program?
+- What is the x86_64 syscall number of openat?
+- What does EPOLLEXCLUSIVE do? What is the difference between MAP_PRIVATE and MAP_SHARED?
+- Where in the kernel does execve copy argv? How does the kernel pick which process the OOM killer kills?
+- What does Dirty in /proc/meminfo mean? How do I read /proc/pressure/memory?
+- Explain this kernel panic: paste a short oops or panic into the question. For a longer one, upload the log as a text file and ask "Explain this kernel panic."
+- Upload a systemd unit or nginx config and ask "What does this config do?"
+- Follow-up chat: ask "Show me C code for audio in Linux", then "more details", then "how do I handle errors in that code?"
 
-Some questions are answered best by running a check, not by reading a file. For admin asks, keywords in the question pick from a fixed list of read-only command templates. The root live helper runs them and the redacted output becomes a `cmd` source, placed before live and prod sources. The label shows the exact command and the time it ran.
+### Admin
 
-| template | runs | picked when the question asks about |
-|---|---|---|
-| `tls_expiry` | `openssl x509 -noout -enddate -subject -in <cert>` for each `/etc/letsencrypt/live/*/fullchain.pem` (found by the helper, never taken from the question) | TLS/SSL certs expiring or renewal |
-| `disk` | `df -h` and `df -i` | disk, inodes, free space |
-| `memory` | `free -m` | memory, RAM, swap |
-| `failed_units` | `systemctl --failed --no-pager` | failed services or units |
-| `oom_kills` | `journalctl -k --since "7 days ago" --no-pager -o short-iso`, then OOM lines filtered in Python | OOM kills, out of memory |
-| `nginx_access` | nginx access log, plus `access.log.1` if needed, filtered by time in Python: top 20 paths, status breakdown, latest 20 entries | 4xx, 5xx, 404, 403, 502, client errors, not found, top URIs or paths, access logs. httpd and Apache map to nginx |
-| `journal_unit` | `journalctl -u <unit> --since <window> --no-pager -n 500` | logs or errors of an allowlisted unit |
+Log in with the admin button to include server data.
 
-For `nginx_access`, `status` is `4xx`, `5xx`, one code from 400 to 599, or `all` (used for top URIs across all statuses). `window` is `15m`, `1h`, `6h` or `24h`; "last day" and "today" map to `24h`, and the default is `1h`. Query strings are removed from paths and entries are redacted. `nginx_5xx` remains an alias that defaults to 5xx. Questions about access logs, URIs or status codes do not also read the service journal.
-
-For `journal_unit`, the unit must be in `RAG_JOURNAL_UNITS` and the window must be one of `15m`, `1h`, `6h`, `24h` (default `1h`).
-
-Safety:
-
-- The model never writes a command. Keywords pick a template id, and the helper checks the id and arguments again before running anything. Unknown ids, units outside the allowlist, windows outside the enum, and strings like `nginx; rm -rf /` or `$(id)` are rejected.
-- Commands run as argv lists, never through a shell.
-- Each command has a timeout (`RAG_CMD_TIMEOUT`, 5 s) and an output cap (`RAG_CMD_MAX_BYTES`, 64 KB), enforced while reading its output. Checking all certificates stops after 15 s. `MYSQL_*` is stripped from the environment. Output is redacted like every other source.
-- Only fullchain certs are read, and openssl prints only dates and the subject. Private keys are never read.
-- `cmd` sources are admin only, like `live`. Public asks never run commands.
-- No extra model call is made to choose a command.
+- Why is nginx returning 502 right now?
+- What are the top 4xx URIs in the last day?
+- What are the top 5xx paths in the last hour?
+- When do the TLS certs expire?
+- Is the disk or memory close to full?
+- Which services failed or got OOM-killed recently?
+- Is MySQL slow right now? Any long-running queries?
+- Any errors in the nginx logs in the last hour?
+- What is net.core.somaxconn set to on this server?
+- Ask "Why is nginx returning 502 right now?", then follow up with "what about the last day?"
 
 ## Corpora
 
-| corpus | source | granularity | size |
-|---|---|---|---|
-| `man` | man-pages project, sections 2, 3, 4, 5, 7, 8 (+2const/2type/3const/3type/3head) | one man page section | 11.8k chunks, 14 MB |
-| `kdocs` | kernel `Documentation/**/*.rst` (no translations) | rst section | 28.7k chunks, 57 MB |
-| `src` | kernel `include/uapi`, `kernel/`, `mm/`, `net/core`, `fs/*.c` + `fs/{proc,notify,iomap,kernfs,ramfs}`, `arch/x86/entry` (incl. syscall tables), `include/linux/syscalls.h` | one function, or a ~60-line region of structs/macros | 47.7k chunks, 66 MB |
-| `sys` | sample snapshot of ~55 /proc, /sys and /etc files from a Linux 6.12 box (`samples/sys_snapshot.json`, redacted, reviewable in git), each tagged with its man page and kernel doc | one file, or one sysctl subtree (`vm.*`, `net.ipv4.*`, ...) | 67 chunks, 0.2 MB |
-| `prod` (admin only) | this server's nginx configs, systemd units, nginx error/access log tails, journal warnings, kernel log, syslog tail, plus the same /proc, /sys, /etc snapshot, collected hourly | 60–80 lines | ~590 chunks, 2.3 MB |
-| `live` (admin only) | the same allowlist plus nginx log tails and summaries, read-only MySQL status, server health, journal (last hour) and an auth.log count-only summary, read at ask time, redacted, BM25-ranked in memory (cached ~30s). Hourly `prod` is the fallback if the live helper is down. Paths and caps are in `sample.env` / `/etc/linux-rag/live.env` | 60–80 lines | in memory |
-| `cmd` (admin only) | output of a fixed read-only command run on this server at ask time, picked by keywords in the question, redacted. The source label shows the exact command and when it ran | one command result | in memory |
-| uploads | your text files, max 3 × 1 MB, per session | 50 lines | in memory |
+| Corpus | Access | Contents |
+|---|---|---|
+| `kdocs` | Public | Kernel `Documentation` `.rst` and `.txt` files, excluding translations, plus `Documentation/ABI` attributes. |
+| `man` | Public | Linux man-pages sections 2, 3, 4, 5, 7, and 8, plus the `*const`, `*type`, and `*head` subsections. |
+| `src` | Public | Selected kernel source: `include/uapi`, `kernel/`, `mm/`, `net/core`, parts of `fs/`, `arch/x86/entry` including syscall tables, and `include/linux/syscalls.h`. |
+| `sys` | Public | A redacted sample snapshot of `/proc`, `/sys`, and `/etc` files, stored in [samples/sys_snapshot.json](samples/sys_snapshot.json). |
+| `prod` | Admin | Hourly index of this server's nginx configs, systemd units, logs, services, listening ports, and system snapshots. |
+| `live` | Admin | Current server configs, logs, health, journals, and MySQL status, read for admin questions. |
+| `cmd` | Admin | Output of allowlisted read-only commands selected by the question. |
+| `upload` | Own session | Up to 3 text files, each up to 1,000,000 bytes, indexed in an in-memory SQLite database for that session. |
 
-`kdocs` also includes `Documentation/ABI` (one chunk per sysfs/procfs attribute). When a snapshot chunk matches, retrieval adds the matching section of its man page and kernel doc (the `Docs:` line on each snapshot) to the context.
+When a `sys`, `prod`, or `live` snapshot matches, search can add the man page or kernel documentation section that explains it.
 
-The public indexes add up to about 145 MB on disk. The kernel sparse checkout is about 180 MB and man-pages about 21 MB.
+## Chat UI
 
-## Privacy and safety
+- **Citations.** Numbered citations appear as clickable chips. Clicking one opens the source list and highlights that source. Each source has a badge showing its corpus; the table above is the legend for these badges. Public documentation sources link to man7.org, docs.kernel.org, or the kernel source on GitHub.
+- **Conversation memory.** Each server session keeps a summary of at most 1,200 characters and the last 2 turns. Each stored answer is cut to 1,500 characters.
+- **Query rewriting.** For a follow-up such as "more details", a small Grok call rewrites the question using the summary and the last turn. The rewritten query is used for BM25 search, command matching, and live search, and is shown with the answer. If rewriting fails or times out, search uses the original question. Rewriting is skipped when there is no history, and for questions longer than 12 words that contain none of a fixed set of reference words.
+- **Rolling summary.** When a turn leaves the last 2, a background call merges it into the summary. The summary keeps entities, file names, syscalls, decisions, and open questions. If it exceeds 1,200 characters, it is truncated.
+- **Answer context.** The answer prompt includes the summary and recent turns before the sources. The model is told to use this history only to understand the question and to cite the current sources for facts.
+- **New chat.** The New chat button calls `POST /api/chat/reset`, which clears the server's summary and recent turns, then clears the page. If the request fails, the page keeps the conversation and shows an error.
+- **Composer.** The text box starts at about three rows and grows as you type, up to 40% of the viewport height. It shrinks after sending. The page focuses it on load, except on touch devices.
+- **Hotkeys.** Enter inserts a new line, and Shift+Enter does the same. Cmd+Enter on Mac or Ctrl+Enter on other platforms sends the message. Enter during IME composition does not send.
+- **Dark mode.** The page follows the system color preference until you use the theme toggle. The chosen theme is saved in `localStorage`.
 
-- **Redaction:** `prod` text passes through `rag/redact.py` before anything is written to disk (tests: `tests/test_redact.py`). It removes IPv4/IPv6/MAC addresses, emails, secrets in `key=value` / `KEY: value` / JSON form (password, token, secret, api key, cookie, session, ...), sensitive query parameters, `user:pass@` URLs, Authorization/Cookie headers, Bearer tokens, PEM and SSH keys, JWTs, and GitHub/xAI/Stripe/AWS/Slack/Google tokens. It also removes long hex and base64 blobs. In access logs, user agents become a coarse class (`UA:bot(curlbot)`, `UA:mobile-browser`) and referer query strings are dropped.
-- **Files that are never read:** the collectors list files first and drop anything matching the denylist before opening it: `*.env`, keys, certs, `letsencrypt`, `htpasswd`, `shadow`/`gshadow`, `sudoers`, SSH host keys, `authorized_keys`, `/proc/<pid>/{environ,cmdline,mem,fd}`, and anything named secret/credential/password/token.
-- **Snapshots:** `/etc/passwd` and `/etc/group` keep system accounts only, and group member lists are emptied. The public sample keeps only the distro's static ids (< 100). `/proc/net/tcp` addresses are masked. The public sample also replaces the box's hostname.
-- **`prod` / `live` access:** results come back only for a session that logged in with the admin password. Everyone else never searches the prod index or triggers a live read. Live sources are labeled with the read time. Denylisted paths are never opened; text is redacted before it is ranked or sent to the model. MySQL credentials are loaded from `/etc/linux-rag/mysql.env` (0600) into the live helper only, via systemd, and are never read from an application `.env`. Those values never appear in chunks, logs, or errors, and are stripped from every helper subprocess except the mysql client (`MYSQL_PWD`). If the variables are unset, MySQL sources are skipped.
-- **Uploads:** stored in an in-memory SQLite database per session. Nobody else can see them, and they're dropped when the session idles out (2 h).
-- **Limits:** 40 requests/min per IP on every endpoint, 5 login attempts/min, 10 uploads/min, 20 questions/day per IP and 400/day overall. Each answer gets ~14k characters of context and 700 max tokens.
-- **Untrusted text:** the UI writes all text with `textContent` and the CSP allows no inline script. The system prompt treats sources and questions as untrusted text.
+The browser saves up to 60 public messages in `sessionStorage` so the conversation survives a reload of the same tab.
 
-## Build and run locally
+## Command sources
 
-```sh
-scripts/build_index.sh                              # clones linux (sparse) + man-pages into corpora/, builds data/*.db (incl. sys.db from samples/)
-python3 -m rag.snapshot --local samples/sys_snapshot.json  # optional: refresh the public sample from this machine, then review the diff
-python3 -m rag.collect_prod --ssh root@HOST data/prod.db   # optional: read-only ssh, redacted
-export XAI_API_KEY=...  RAG_ADMIN_PASSWORD=...       # admin login needs >= 12 chars
-python3 -m rag.server                                # http://127.0.0.1:8795/rag/
-python3 -m unittest discover -s tests -t .           # redactor, rate limits, chunking, retrieval, server
+For admin questions, keywords select up to 4 commands from [rag/cmds.py](rag/cmds.py). Choosing a command does not require a model call. The model never writes commands.
+
+| Template | Arguments | What it reads or runs |
+|---|---|---|
+| `tls_expiry` | None | `openssl x509 -noout -enddate -subject -in <cert>` for Let's Encrypt `fullchain.pem` files found by the helper. |
+| `disk` | None | `df -h` and `df -i`. |
+| `memory` | None | `free -m`. |
+| `failed_units` | None | `systemctl --failed --no-pager`. |
+| `oom_kills` | None | Kernel journal for the last 7 days, filtered to OOM messages. |
+| `nginx_access` | `status`, `window` | Nginx access log, plus the uncompressed `.1` rotated log if needed. Returns the top 20 paths, status counts, and latest 20 entries. |
+| `nginx_5xx` | `status`, `window` | Variant of `nginx_access` that accepts only 5xx statuses and defaults to `5xx`. |
+| `journal_unit` | `unit`, `window` | `journalctl -u <unit>` for a configured unit and time window, up to the last 500 lines. |
+
+Arguments:
+
+- `status`: `4xx`, `5xx`, `all`, or one status code from 400 to 599. `nginx_access` defaults to `4xx`.
+- `window`: `15m`, `1h`, `6h`, or `24h`. Default: `1h`. "Last day" and "today" select `24h`.
+- `unit`: a unit listed in `RAG_JOURNAL_UNITS`, containing only letters, digits, `_`, `.`, `@`, or `-`.
+
+Safety model:
+
+- Only admin questions run commands.
+- The web server sends a template id and arguments over the `/run/linux-rag/live.sock` Unix socket to the root helper, `linux-rag-live.service`. The socket is mode 0660.
+- The helper validates the template and every argument again. Unknown templates, extra arguments, and invalid values are rejected.
+- Commands execute as argument lists with `shell=False`.
+- Each command has a 5-second timeout (`RAG_CMD_TIMEOUT`) and a 65,536-byte output cap (`RAG_CMD_MAX_BYTES`). Certificate checks cover at most 40 certificates and stop after 15 seconds.
+- The certificate command accepts only `fullchain.pem` files and prints the expiry date and subject. It does not read private keys.
+- MySQL environment variables are removed from command subprocesses. Output is redacted before it leaves the helper. Access-log paths have query strings removed.
+
+## Live sources and redaction
+
+The root helper collects live data for admin questions:
+
+- Nginx configs and systemd units, nginx access and error logs, and a summary of nginx status codes and upstream errors.
+- Kernel logs, journal warnings, and the last hour of journal entries for configured units.
+- A snapshot of selected `/proc`, `/sys`, and `/etc` files.
+- Server health: load, memory, disk and inode usage, top processes, failed units, OOM kills, listening ports, and certificate expiry dates.
+- Read-only MySQL status, process list, InnoDB status, and table sizes. Only a fixed set of `SHOW` and `SELECT` statements is allowed, and query values are redacted. MySQL is skipped if its credentials are not configured.
+- Counts from the authentication log, without usernames or addresses.
+
+The default live cache lasts 30 seconds. The helper redacts the text, and search returns up to 12 live chunks ranked with BM25. If the helper is unavailable, the hourly `prod` index still provides server data.
+
+[rag/redact.py](rag/redact.py) removes passwords, tokens, API keys, credential headers and URLs, PEM blocks, SSH keys, email addresses, IP and MAC addresses, phone numbers, and long hex or base64 strings. In access logs it also removes referrer query strings and replaces user agents with a broad category. `prod` data is redacted before it is written to disk. `live` data is redacted before ranking.
+
+Collectors apply a path denylist before opening files. It excludes environment files, keys, certificates, `/etc/letsencrypt`, shadow files, sudoers, SSH files, and sensitive process files. The certificate checks are the exception and read only public certificate files. Snapshots keep only system accounts from `/etc/passwd` and `/etc/group`, and empty the group member lists.
+
+## Privacy
+
+- Only a session logged in with the admin password can search `prod`, read `live` data, or run `cmd` commands.
+- Answers from an admin session, answers with `cmd`, `live`, or `prod` sources, and questions asked as admin stay in the browser's memory. They are never saved to `sessionStorage`.
+- Logout removes admin messages from the page. The same happens when the server reports that the session is no longer admin or the status check fails.
+- On the server, logout or a non-admin session removes admin turns and clears any summary containing admin content.
+- If the user logs out, the admin state changes, or the chat is reset while an answer is in flight, the server discards that answer. It neither stores nor returns it.
+- Uploads and sessions are held in memory. Sessions expire after 2 hours of inactivity. New chat clears conversation history but does not remove uploads; remove uploads with their attachment controls.
+- Selected source text, conversation context, and the question are sent to the xAI API to generate answers.
+- The UI inserts user and model text as text nodes. Its Content Security Policy does not allow inline scripts.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    B[Browser at /rag/] --> N[nginx]
+    N --> S[linux-rag web server]
+    S --> P[(Public SQLite indexes)]
+    S --> U[(In-memory sessions, uploads, history)]
+    S -->|admin only| D[(Hourly prod index)]
+    S -->|admin only, Unix socket| H[linux-rag-live root helper]
+    H --> L[Live reads and allowlisted commands]
+    C[Hourly collect timer] --> D
+    S --> G[Grok via xAI API]
 ```
 
-Config (env): `RAG_PORT` (8795), `RAG_DATA` (./data), `RAG_MODEL`, `RAG_MAX_TOKENS` (700), `RAG_PER_IP_DAILY` (20), `RAG_GLOBAL_DAILY` (400), `RAG_REQ_PER_MIN` (40). Live helper paths and caps: see `sample.env`.
+The web server runs as the unprivileged `linux-rag` user and serves both the frontend and the JSON API. It orders context as uploads, `cmd`, `live`, `prod`, then the public corpora.
 
-## Deploy (grepawk.com)
+## Limits and cost controls
+
+| Limit | Default |
+|---|---|
+| Questions per visitor IP per day | 20 (`RAG_PER_IP_DAILY`), reset at UTC midnight |
+| Questions across all visitors per day | 400 (`RAG_GLOBAL_DAILY`), reset at UTC midnight |
+| Requests per visitor IP, all endpoints | 40 per minute (`RAG_REQ_PER_MIN`) |
+| Login attempts per IP | 5 per minute |
+| Uploads per IP | 10 per minute |
+| Uploaded files | 3 per session, 1,000,000 bytes each, text only |
+| Question length | 2,000 characters |
+| Sessions | 5,000 maximum, expire after 2 hours idle |
+| Source context per answer | 14,000 characters; 2,000 per source, or 6,000 for an access-log report |
+| Answer model | `grok-4.20-0309-non-reasoning` (`RAG_MODEL`) |
+| Answer length | 700 tokens (`RAG_MAX_TOKENS`) |
+| Concurrent model calls | 4 for answers, plus 2 separate slots for memory calls |
+
+The first question makes one model call. A follow-up normally adds at most two small calls: one to rewrite the query (80 tokens, 5-second timeout) and one to update the summary (250 tokens, 15-second timeout). The daily cap counts questions, not these extra calls. The server logs token usage for each model call.
+
+## Run locally
+
+Requires Python 3 with SQLite FTS5, Git, and an xAI API key.
 
 ```sh
-XAI_API_KEY=... deploy/deploy.sh root@64.23.239.208
+scripts/build_index.sh
+export XAI_API_KEY='your-api-key'
+export RAG_ADMIN_PASSWORD='choose-a-local-password-of-12-or-more-characters'
+python3 -m rag.server
 ```
 
-What it does (idempotent):
-1. Runs the tests and rsyncs the code to `/opt/linux-rag`.
-2. Creates the `linux-rag` system user, `/var/lib/linux-rag` (data, 0750) and `/etc/linux-rag/secrets` (root:root 0600).
-3. Generates `RAG_ADMIN_PASSWORD` into `/etc/linux-rag/secrets` if it isn't there yet, without printing it. If the server has no `XAI_API_KEY`, it writes yours there, sent over ssh stdin.
-4. Builds the public indexes on the server as `linux-rag`.
-5. Installs `linux-rag.service` (127.0.0.1:8795), `linux-rag-live.service` (root helper: redacted live reads over a unix socket at ask time), plus `linux-rag-collect.service` and an hourly `.timer` that rebuilds the admin index as root (read-only, redacted).
-6. Restarts the service and checks `/rag/api/health`.
+Open http://localhost:8795/rag/. [`scripts/build_index.sh`](scripts/build_index.sh) clones a sparse copy of the Linux kernel and the man-pages repository into `corpora/` and builds the public indexes in `data/`. It also accepts custom directories: `scripts/build_index.sh [CORPORA_DIR] [DATA_DIR]`. If updating an existing checkout fails, it rebuilds from that checkout.
 
-nginx: the `/rag/` location lives in finalcut's `nginx/finalcut-site.conf`, installed by finalcut's deploy. Deploy this service before that route goes live.
+Optional commands:
 
-To read the admin password on the server: `grep RAG_ADMIN_PASSWORD /etc/linux-rag/secrets` (root only).
+```sh
+# Refresh the public sample from this machine, then review the changes.
+python3 -m rag.snapshot --local samples/sys_snapshot.json
+
+# Build an admin index from a remote server over SSH.
+python3 -m rag.collect_prod --ssh root@HOST data/prod.db
+```
+
+The server reads environment variables directly. It does not load [sample.env](sample.env) automatically. That file documents the live helper's settings.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `XAI_API_KEY` | None | xAI API key. |
+| `RAG_ADMIN_PASSWORD` | None | Admin password. Admin login is disabled if it is shorter than 12 characters. |
+| `RAG_HOST`, `RAG_PORT` | Loopback address, `8795` | Web server address and port. |
+| `RAG_DATA` | `./data` | Directory containing the indexes. |
+| `RAG_LIVE_SOCKET` | None | Unix socket of the live helper. |
+| `RAG_MODEL`, `RAG_MAX_TOKENS` | See limits above | Model and answer length. |
+| `RAG_PER_IP_DAILY`, `RAG_GLOBAL_DAILY`, `RAG_REQ_PER_MIN` | See limits above | Usage limits. |
+
+Without `RAG_LIVE_SOCKET`, command sources return nothing, and admin questions collect live data directly from the local machine. To use a helper, run `python3 -m rag.live --serve PATH`, setting `RAG_LIVE_SOCKET` to the same path for the web server.
+
+Live and command settings include `RAG_LIVE_CACHE_TTL`, file and log limits, `RAG_JOURNAL_UNITS`, `RAG_CMD_TIMEOUT`, `RAG_CMD_MAX_BYTES`, and `RAG_CERT_GLOB`. See [sample.env](sample.env) for the rest of the helper configuration.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests -t .
+```
+
+The tests use Python's `unittest` and mock the Grok API. They cover indexing, retrieval, command validation, live reads, redaction, rate limits, the HTTP server, and conversation memory.
+
+## Deploy
+
+```sh
+deploy/deploy.sh root@HOST
+```
+
+Run [`deploy/deploy.sh`](deploy/deploy.sh) from a checkout with root SSH access to the server. Both machines need `rsync`. The script:
+
+1. Runs the tests and copies the code to `/opt/linux-rag`, excluding `.git`, data, and corpora.
+2. Creates the `linux-rag` system user and the data and configuration directories if needed.
+3. Creates the admin password if none is configured. If the server has no xAI API key and `XAI_API_KEY` is set locally, it sends that key to the server over SSH.
+4. Builds the public indexes as `linux-rag`.
+5. Installs the systemd units, runs the admin collector, enables the hourly collection timer, and restarts `linux-rag-live` and `linux-rag`.
+6. Checks `/rag/api/health`.
+
+In production, systemd loads secrets from `/etc/linux-rag/secrets` for the web server. The live helper loads `/etc/linux-rag/live.env`, created from `sample.env` if missing, and optional MySQL credentials from `/etc/linux-rag/mysql.env`. The web server listens on loopback port 8795, and nginx proxies `/rag/` to it.
+
+Rollback tarballs of previous versions are kept separately in `/root/linux-rag-rollback`. The deploy script does not create them or perform rollbacks.
